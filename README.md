@@ -16,6 +16,7 @@ Cross-platform, CGO-free Go audio library powered by [`purego`](https://github.c
 | `github.com/banditmoscow1337/moho/mixer` | Playback-only sound/music `Driver` with voice priority, streaming, 8/16/24/32-bit float PCM and `slog` diagnostics | `moho` |
 | `github.com/banditmoscow1337/moho/decode` | WAV (8/16/24-bit PCM, IEEE float32, `WAVE_FORMAT_EXTENSIBLE`) and MP3 file decoders | `moho/mixer`, `go-mp3` |
 | `github.com/banditmoscow1337/moho/voicebuf` | Pooled wire buffers for zero-copy P2P ingress/egress | stdlib |
+| `github.com/banditmoscow1337/moho/pcm` | Zero-alloc float32 PCM mixing, linear/dB gain, click-free `GainRamp`, stereo pan/balance, per-channel ops, and hard/soft clipping | stdlib |
 
 ## Quick Start
 
@@ -58,5 +59,5 @@ if err := engine.Start(func(packet []byte) {
 ```bash
 go test -race ./...
 go test -tags moho_noaudio ./...
-go test -bench=. -benchmem ./voice ./mixer
+go test -bench=. -benchmem ./pcm ./voice ./mixer
 ```

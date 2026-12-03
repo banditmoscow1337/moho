@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/banditmoscow1337/moho"
+	"github.com/banditmoscow1337/moho/pcm"
 )
 
 const (
@@ -73,7 +74,8 @@ func (s *Sound) OpenPCM() (io.ReadCloser, error) {
 type soundVoice struct {
 	id, started                                   VoiceID
 	name, category                                string
-	priority, baseVolume                          float64
+	priority, baseVolume, pan                     float64
+	gain, panL, panR                              pcm.GainRamp
 	sound                                         *Sound
 	format                                        PCMFormat
 	width                                         int
@@ -95,7 +97,9 @@ type Driver struct {
 	device                moho.Device
 	voices                []soundVoice
 	cache                 map[string]cachedPCM
-	master                float64
+	master                pcm.GainRamp
+	categoryGains         map[string]*pcm.GainRamp
+	softClip              bool
 	serial                VoiceID
 	paused                bool
 	closed                bool
@@ -155,6 +159,7 @@ type driverConfig struct {
 	streamName     string
 	logger         *slog.Logger
 	reportInterval time.Duration
+	softClip       bool
 }
 
 // Option configures a Driver created by New or NewWithBackend.
@@ -177,6 +182,12 @@ func WithDiagnosticsLogger(logger *slog.Logger, interval time.Duration) Option {
 		c.logger = logger
 		c.reportInterval = interval
 	}
+}
+
+// WithSoftClip enables smooth tanh soft-clipping above 0.95 on the final
+// mixed output instead of hard clamping at [-1, 1].
+func WithSoftClip(enabled bool) Option {
+	return func(c *driverConfig) { c.softClip = enabled }
 }
 
 // New opens a playback-only device with a bounded number of voices.
@@ -207,7 +218,8 @@ func NewWithBackend(maxVoices int, backend moho.Backend, opts ...Option) (*Drive
 		cfg.reportInterval = 3 * time.Second
 	}
 	d := &Driver{
-		backend: backend, voices: make([]soundVoice, maxVoices), cache: make(map[string]cachedPCM), master: 1,
+		backend: backend, voices: make([]soundVoice, maxVoices), cache: make(map[string]cachedPCM),
+		master: pcm.NewGainRamp(1.0), categoryGains: make(map[string]*pcm.GainRamp), softClip: cfg.softClip,
 		logger: cfg.logger, reportInterval: cfg.reportInterval, nextReport: time.Now().Add(cfg.reportInterval),
 	}
 	if err := backend.Init(); err != nil {
@@ -348,14 +360,14 @@ func (d *Driver) play(sound *Sound, priority float64, loop, duringPause bool) (V
 	}
 	d.mu.Unlock()
 	d.releaseLocked(&d.voices[slot])
-	var pcm []byte
+	var pcmData []byte
 	if !sound.Streaming {
-		pcm, err = d.staticPCM(sound)
+		pcmData, err = d.staticPCM(sound)
 		if err != nil {
 			return 0, err
 		}
 	} else {
-		pcm = make([]byte, 0, soundStreamAhead+soundChunk)
+		pcmData = make([]byte, 0, soundStreamAhead+soundChunk)
 	}
 	d.serial++
 	if d.serial == 0 {
@@ -369,8 +381,9 @@ func (d *Driver) play(sound *Sound, priority float64, loop, duringPause bool) (V
 	d.mu.Lock()
 	*v = soundVoice{
 		id: d.serial, started: d.serial, name: sound.Name, category: sound.Category,
-		priority: priority, baseVolume: sound.BaseVolume, sound: sound, format: sound.Format, width: width,
-		pcm: pcm, streamWake: wake, streamStop: stop, streaming: sound.Streaming,
+		priority: priority, baseVolume: sound.BaseVolume, gain: pcm.NewGainRamp(1.0),
+		panL: pcm.NewGainRamp(1.0), panR: pcm.NewGainRamp(1.0), sound: sound, format: sound.Format, width: width,
+		pcm: pcmData, streamWake: wake, streamStop: stop, streaming: sound.Streaming,
 		loop: loop, protected: sound.Protected, duringPause: duringPause && d.paused,
 	}
 	d.mu.Unlock()
@@ -617,17 +630,166 @@ func (d *Driver) ResumeAll() {
 	d.mu.Unlock()
 }
 
-// SetMasterGain sets the gain of every voice, from silence at 0 to full at 1.
+// SetMasterGain sets the gain of every voice immediately, from silence at 0 to
+// full at 1. Use [pcm.DBToGain] to convert from decibels.
 func (d *Driver) SetMasterGain(gain float64) error {
+	return d.RampMasterGain(gain, 0)
+}
+
+// RampMasterGain smoothly ramps the master gain to gain (in [0, 1]) over
+// duration to prevent audible clicks. If duration <= 0, the gain changes immediately.
+func (d *Driver) RampMasterGain(gain float64, duration time.Duration) error {
 	if gain < 0 || gain > 1 || math.IsNaN(gain) {
 		return errors.New("audio gain must be in [0,1]")
 	}
 	d.controlMu.Lock()
 	defer d.controlMu.Unlock()
 	d.mu.Lock()
-	d.master = gain
+	d.master.SetTargetDuration(gain, duration, soundOutputRate)
 	d.mu.Unlock()
 	return nil
+}
+
+// MasterGain returns the current target master gain.
+func (d *Driver) MasterGain() float64 {
+	d.mu.Lock()
+	g := d.master.Target()
+	d.mu.Unlock()
+	return g
+}
+
+// SetVoiceGain sets the linear gain multiplier for a single active voice
+// immediately (1.0 = unity, >= 0).
+func (d *Driver) SetVoiceGain(id VoiceID, gain float64) error {
+	return d.RampVoiceGain(id, gain, 0)
+}
+
+// RampVoiceGain smoothly ramps the linear gain multiplier for a single active
+// voice over duration. If duration <= 0, the gain changes immediately.
+func (d *Driver) RampVoiceGain(id VoiceID, gain float64, duration time.Duration) error {
+	if !pcm.ValidGain(gain) {
+		return errors.New("voice gain must be finite and >= 0")
+	}
+	if id == 0 {
+		return errors.New("voice not found")
+	}
+	d.controlMu.Lock()
+	defer d.controlMu.Unlock()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return errors.New("audio is closed")
+	}
+	for i := range d.voices {
+		if d.voices[i].id == id && !d.voices[i].done {
+			d.voices[i].gain.SetTargetDuration(gain, duration, soundOutputRate)
+			return nil
+		}
+	}
+	return errors.New("voice not found")
+}
+
+// VoiceGain returns the current target linear gain for an active voice.
+func (d *Driver) VoiceGain(id VoiceID) (float64, bool) {
+	if id == 0 {
+		return 0, false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for i := range d.voices {
+		if d.voices[i].id == id && !d.voices[i].done {
+			return d.voices[i].gain.Target(), true
+		}
+	}
+	return 0, false
+}
+
+// SetVoicePan sets the stereo balance/pan for a single active voice immediately
+// in [-1, 1] (-1 = full left, 0 = center unity, +1 = full right).
+func (d *Driver) SetVoicePan(id VoiceID, pan float64) error {
+	return d.RampVoicePan(id, pan, 0)
+}
+
+// RampVoicePan smoothly ramps the stereo balance/pan for a single active voice
+// to pan (in [-1, 1]) over duration to avoid audible clicks.
+func (d *Driver) RampVoicePan(id VoiceID, pan float64, duration time.Duration) error {
+	if !pcm.ValidPan(pan) {
+		return errors.New("voice pan must be in [-1,1]")
+	}
+	if id == 0 {
+		return errors.New("voice not found")
+	}
+	d.controlMu.Lock()
+	defer d.controlMu.Unlock()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return errors.New("audio is closed")
+	}
+	left, right := pcm.BalanceGains(pan)
+	for i := range d.voices {
+		if d.voices[i].id == id && !d.voices[i].done {
+			d.voices[i].pan = pan
+			d.voices[i].panL.SetTargetDuration(float64(left), duration, soundOutputRate)
+			d.voices[i].panR.SetTargetDuration(float64(right), duration, soundOutputRate)
+			return nil
+		}
+	}
+	return errors.New("voice not found")
+}
+
+// VoicePan returns the current target stereo pan in [-1, 1] for an active voice.
+func (d *Driver) VoicePan(id VoiceID) (float64, bool) {
+	if id == 0 {
+		return 0, false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for i := range d.voices {
+		if d.voices[i].id == id && !d.voices[i].done {
+			return d.voices[i].pan, true
+		}
+	}
+	return 0, false
+}
+
+// SetCategoryGain sets the linear gain multiplier for all voices with the given
+// Sound.Category immediately (1.0 = unity, >= 0).
+func (d *Driver) SetCategoryGain(category string, gain float64) error {
+	return d.RampCategoryGain(category, gain, 0)
+}
+
+// RampCategoryGain smoothly ramps the linear gain multiplier for all voices
+// with the given Sound.Category over duration.
+func (d *Driver) RampCategoryGain(category string, gain float64, duration time.Duration) error {
+	if !pcm.ValidGain(gain) {
+		return errors.New("category gain must be finite and >= 0")
+	}
+	d.controlMu.Lock()
+	defer d.controlMu.Unlock()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return errors.New("audio is closed")
+	}
+	r, ok := d.categoryGains[category]
+	if !ok {
+		ramp := pcm.NewGainRamp(1.0)
+		r = &ramp
+		d.categoryGains[category] = r
+	}
+	r.SetTargetDuration(gain, duration, soundOutputRate)
+	return nil
+}
+
+// CategoryGain returns the current target linear gain for a category (1.0 if unset).
+func (d *Driver) CategoryGain(category string) float64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if r, ok := d.categoryGains[category]; ok {
+		return r.Target()
+	}
+	return 1.0
 }
 
 // Close stops playback, closes streams and releases the native backend.
@@ -676,7 +838,18 @@ func (d *Driver) callback(output, _ []byte, frameCount uint32) {
 		if v.id == 0 || v.done || d.paused && !v.duringPause {
 			continue
 		}
-		gain := float32(d.master * v.baseVolume)
+		catRamp := d.categoryGains[v.category]
+		ramping := v.gain.Active() || v.panL.Active() || v.panR.Active() || (catRamp != nil && catRamp.Active())
+		var constGainL, constGainR float32
+		if !ramping {
+			cg := 1.0
+			if catRamp != nil {
+				cg = catRamp.Target()
+			}
+			base := v.gain.Target() * cg * v.baseVolume
+			constGainL = float32(base * v.panL.Target())
+			constGainR = float32(base * v.panR.Target())
+		}
 		for frame := 0; frame < frames; frame++ {
 			left, right, ok := v.nextFrame()
 			if !ok {
@@ -685,9 +858,22 @@ func (d *Driver) callback(output, _ []byte, frameCount uint32) {
 				}
 				break
 			}
+			gainL, gainR := constGainL, constGainR
+			if ramping {
+				vg := v.gain.Next()
+				pl := v.panL.Next()
+				pr := v.panR.Next()
+				cg := float32(1)
+				if catRamp != nil {
+					cg = catRamp.At(frame)
+				}
+				base := vg * cg * float32(v.baseVolume)
+				gainL = base * pl
+				gainR = base * pr
+			}
 			i := frame * 8
-			left = math.Float32frombits(binary.LittleEndian.Uint32(output[i:])) + left*gain
-			right = math.Float32frombits(binary.LittleEndian.Uint32(output[i+4:])) + right*gain
+			left = math.Float32frombits(binary.LittleEndian.Uint32(output[i:])) + left*gainL
+			right = math.Float32frombits(binary.LittleEndian.Uint32(output[i+4:])) + right*gainR
 			binary.LittleEndian.PutUint32(output[i:], math.Float32bits(left))
 			binary.LittleEndian.PutUint32(output[i+4:], math.Float32bits(right))
 		}
@@ -709,33 +895,20 @@ func (d *Driver) callback(output, _ []byte, frameCount uint32) {
 			}
 		}
 	}
-	nonzero := false
-	for frame := 0; frame < frames; frame++ {
-		for channel := 0; channel < 2; channel++ {
-			i := frame*8 + channel*4
-			sample := sanitizeSample(math.Float32frombits(binary.LittleEndian.Uint32(output[i:])))
-			if sample != 0 {
-				nonzero = true
-			}
-			binary.LittleEndian.PutUint32(output[i:], math.Float32bits(sample))
-		}
+	for _, cr := range d.categoryGains {
+		cr.Advance(frames)
+	}
+	mixed := output[:frames*8]
+	d.master.ApplyBytesLE(mixed, 2)
+	var nonzero bool
+	if d.softClip {
+		nonzero = pcm.SoftClipBytesLE(mixed)
+	} else {
+		nonzero = pcm.ClampBytesLE(mixed)
 	}
 	if nonzero {
 		d.nonzeroMixerCallbacks.Add(1)
 	}
-}
-
-func sanitizeSample(s float32) float32 {
-	if s != s { // NaN
-		return 0
-	}
-	if s > 1 {
-		return 1
-	}
-	if s < -1 {
-		return -1
-	}
-	return s
 }
 
 func (v *soundVoice) nextFrame() (float32, float32, bool) {
@@ -787,17 +960,17 @@ func (v *soundVoice) nextFrame() (float32, float32, bool) {
 	return l0 + (l1-l0)*frac, r0 + (r1-r0)*frac, true
 }
 
-func decodeSample(pcm []byte, i, bits int) float32 {
+func decodeSample(data []byte, i, bits int) float32 {
 	switch bits {
 	case 8:
-		return (float32(pcm[i]) - 128) / 128
+		return (float32(data[i]) - 128) / 128
 	case 16:
-		return float32(int16(binary.LittleEndian.Uint16(pcm[i:]))) / 32768
+		return float32(int16(binary.LittleEndian.Uint16(data[i:]))) / 32768
 	case 24:
-		v := int32(pcm[i]) | int32(pcm[i+1])<<8 | int32(int8(pcm[i+2]))<<16
+		v := int32(data[i]) | int32(data[i+1])<<8 | int32(int8(data[i+2]))<<16
 		return float32(v) / 8388608
 	case 32:
-		return sanitizeSample(math.Float32frombits(binary.LittleEndian.Uint32(pcm[i:])))
+		return pcm.ClampSample(math.Float32frombits(binary.LittleEndian.Uint32(data[i:])))
 	default:
 		return 0
 	}

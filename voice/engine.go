@@ -10,8 +10,10 @@ import (
 	"maps"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/banditmoscow1337/moho"
+	"github.com/banditmoscow1337/moho/pcm"
 	"github.com/banditmoscow1337/moho/voicebuf"
 )
 
@@ -78,12 +80,17 @@ type JitterBuffer struct {
 	targetDepth int
 	decoder     Decoder
 	stats       JitterStats
+
+	gainMu sync.Mutex
+	gain   pcm.GainRamp
 }
 
 var (
 	errEngineClosed    = errors.New("voice: engine cleaned up")
 	errNilBackend      = errors.New("voice: audio backend is nil")
 	errNilCodecFactory = errors.New("voice: codec factory is nil")
+	errInvalidGain     = errors.New("voice: gain must be finite and >= 0")
+	errPeerNotFound    = errors.New("voice: peer not found")
 )
 
 // emptyInputs is an immutable empty peer map shared by idle engines.
@@ -101,6 +108,7 @@ func NewJitterBuffer(targetDepth int) *JitterBuffer {
 	return &JitterBuffer{
 		buffering:   true,
 		targetDepth: targetDepth,
+		gain:        pcm.NewGainRamp(1.0),
 	}
 }
 
@@ -319,13 +327,33 @@ func (jb *JitterBuffer) Cleanup() {
 	jb.decodeMu.Unlock()
 }
 
-func (jb *JitterBuffer) decode(packet []byte, pcm []float32) (int, error) {
+func (jb *JitterBuffer) decode(packet []byte, samples []float32) (int, error) {
 	jb.decodeMu.Lock()
 	defer jb.decodeMu.Unlock()
 	if jb.decoder == nil {
 		return 0, errors.New("audio decoder closed")
 	}
-	return jb.decoder.DecodeFloat32(packet, pcm)
+	return jb.decoder.DecodeFloat32(packet, samples)
+}
+
+func (jb *JitterBuffer) setGain(gain float64, duration time.Duration) {
+	jb.gainMu.Lock()
+	jb.gain.SetTargetDuration(gain, duration, SampleRate)
+	jb.gainMu.Unlock()
+}
+
+func (jb *JitterBuffer) targetGain() float64 {
+	jb.gainMu.Lock()
+	g := jb.gain.Target()
+	jb.gainMu.Unlock()
+	return g
+}
+
+func (jb *JitterBuffer) mixInto(dst, src []float32) int {
+	jb.gainMu.Lock()
+	n := jb.gain.MixAdd(dst, src, Channels)
+	jb.gainMu.Unlock()
+	return n
 }
 
 // Audio Engine
@@ -368,6 +396,10 @@ type Engine struct {
 
 	// muted state: 0 = unmuted, 1 = muted
 	muted int32
+
+	gainMu     sync.Mutex
+	inputGain  pcm.GainRamp
+	outputGain pcm.GainRamp
 }
 
 // NewEngine creates a new, idle audio engine using the platform's default audio
@@ -381,8 +413,10 @@ func NewEngine(codecs CodecFactory) *Engine {
 // opening a native audio device. Each Engine owns its backend and codec states.
 func NewEngineWithComponents(backend moho.Backend, codecs CodecFactory) *Engine {
 	e := &Engine{
-		backend: backend,
-		codecs:  codecs,
+		backend:    backend,
+		codecs:     codecs,
+		inputGain:  pcm.NewGainRamp(1.0),
+		outputGain: pcm.NewGainRamp(1.0),
 	}
 	e.callback = e.onAudioCallback
 	e.inputs.Store(emptyInputs)
@@ -408,6 +442,107 @@ func (e *Engine) SetMute(muted bool) {
 // It is safe for concurrent use.
 func (e *Engine) IsMuted() bool {
 	return atomic.LoadInt32(&e.muted) == 1
+}
+
+// SetInputGain sets the linear microphone gain immediately (1.0 = unity,
+// values > 1.0 boost). Use [pcm.DBToGain] to convert from decibels.
+func (e *Engine) SetInputGain(gain float64) error {
+	return e.RampInputGain(gain, 0)
+}
+
+// RampInputGain smoothly ramps the linear microphone gain to gain over duration
+// to avoid audible clicks. If duration <= 0, the gain changes immediately.
+func (e *Engine) RampInputGain(gain float64, duration time.Duration) error {
+	if !pcm.ValidGain(gain) {
+		return errInvalidGain
+	}
+	e.gainMu.Lock()
+	e.inputGain.SetTargetDuration(gain, duration, SampleRate)
+	e.gainMu.Unlock()
+	return nil
+}
+
+// InputGain returns the current target linear microphone gain.
+func (e *Engine) InputGain() float64 {
+	e.gainMu.Lock()
+	g := e.inputGain.Target()
+	e.gainMu.Unlock()
+	return g
+}
+
+// SetOutputGain sets the linear master playback gain immediately (1.0 = unity,
+// values > 1.0 boost before the soft-clip limiter). Use [pcm.DBToGain] to
+// convert from decibels.
+func (e *Engine) SetOutputGain(gain float64) error {
+	return e.RampOutputGain(gain, 0)
+}
+
+// RampOutputGain smoothly ramps the linear master playback gain to gain over
+// duration to avoid audible clicks. If duration <= 0, the gain changes immediately.
+func (e *Engine) RampOutputGain(gain float64, duration time.Duration) error {
+	if !pcm.ValidGain(gain) {
+		return errInvalidGain
+	}
+	e.gainMu.Lock()
+	e.outputGain.SetTargetDuration(gain, duration, SampleRate)
+	e.gainMu.Unlock()
+	return nil
+}
+
+// OutputGain returns the current target linear master playback gain.
+func (e *Engine) OutputGain() float64 {
+	e.gainMu.Lock()
+	g := e.outputGain.Target()
+	e.gainMu.Unlock()
+	return g
+}
+
+// SetPeerGain sets the linear playback gain for a specific peer immediately.
+// Returns an error if gain is invalid or the peer is not registered.
+func (e *Engine) SetPeerGain(id string, gain float64) error {
+	return e.RampPeerGain(id, gain, 0)
+}
+
+// RampPeerGain smoothly ramps the linear playback gain for a specific peer over
+// duration. If duration <= 0, the gain changes immediately.
+func (e *Engine) RampPeerGain(id string, gain float64, duration time.Duration) error {
+	if !pcm.ValidGain(gain) {
+		return errInvalidGain
+	}
+	e.mixMu.RLock()
+	jb, exists := e.inputs.Load().(map[string]*JitterBuffer)[id]
+	if exists {
+		jb.setGain(gain, duration)
+	}
+	e.mixMu.RUnlock()
+	if !exists {
+		return errPeerNotFound
+	}
+	return nil
+}
+
+// PeerGain returns the target linear gain for a registered peer.
+func (e *Engine) PeerGain(id string) (float64, bool) {
+	e.mixMu.RLock()
+	jb, exists := e.inputs.Load().(map[string]*JitterBuffer)[id]
+	var g float64
+	if exists {
+		g = jb.targetGain()
+	}
+	e.mixMu.RUnlock()
+	return g, exists
+}
+
+func (e *Engine) applyInputGain(buf []float32) {
+	e.gainMu.Lock()
+	e.inputGain.Apply(buf, Channels)
+	e.gainMu.Unlock()
+}
+
+func (e *Engine) applyOutputGain(buf []float32) {
+	e.gainMu.Lock()
+	e.outputGain.Apply(buf, Channels)
+	e.gainMu.Unlock()
 }
 
 // EnsureContext initializes the backend without opening a capture device.
@@ -700,6 +835,10 @@ func (e *Engine) Cleanup() {
 	e.timingEnabled = false
 	e.generation = 0
 	atomic.StoreInt32(&e.muted, 0)
+	e.gainMu.Lock()
+	e.inputGain.SetImmediate(1.0)
+	e.outputGain.SetImmediate(1.0)
+	e.gainMu.Unlock()
 	e.controlMu.Unlock()
 }
 

@@ -2,12 +2,12 @@ package voice
 
 import (
 	"encoding/binary"
-	"math"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/banditmoscow1337/moho"
+	"github.com/banditmoscow1337/moho/pcm"
 )
 
 var pipelinePool = sync.Pool{
@@ -216,13 +216,11 @@ func (p *audioPipeline) processFrame(w *pcmWorker, send func([]byte)) {
 		}()
 	}
 
-	muted := p.engine.IsMuted()
-	for i := range w.pcm {
-		if muted {
-			w.pcm[i] = 0
-		} else {
-			w.pcm[i] = math.Float32frombits(binary.LittleEndian.Uint32(w.input[i*4:]))
-		}
+	if p.engine.IsMuted() {
+		clear(w.pcm)
+	} else {
+		pcm.DecodeFloat32LE(w.pcm, w.input)
+		p.engine.applyInputGain(w.pcm)
 	}
 
 	n, err := p.engine.enc.EncodeFloat32(w.pcm, w.encoded[2:])
@@ -254,17 +252,15 @@ func (p *audioPipeline) processFrame(w *pcmWorker, send func([]byte)) {
 			p.decodeErrors.Add(1)
 		}
 		if err == nil {
-			for i := range min(n*Channels, len(w.mixed)) {
-				w.mixed[i] += w.decoded[i]
-			}
+			samples := min(n*Channels, len(w.mixed))
+			jb.mixInto(w.mixed[:samples], w.decoded[:samples])
 		}
 	}
 	p.engine.mixMu.RUnlock()
 
-	for i, sample := range w.mixed {
-		sample = sanitizeAndLimit(sample)
-		binary.LittleEndian.PutUint32(w.output[i*4:], math.Float32bits(sample))
-	}
+	p.engine.applyOutputGain(w.mixed)
+	pcm.SoftClip(w.mixed)
+	pcm.EncodeFloat32LE(w.output, w.mixed)
 
 	if p.playback.Len()+frameBytes <= p.playback.Cap() {
 		p.playback.WriteBytes(w.output)
@@ -276,15 +272,5 @@ func (p *audioPipeline) processFrame(w *pcmWorker, send func([]byte)) {
 // sanitizeAndLimit eliminates NaN/Inf and applies a transparent soft-clip knee
 // above 0.95 so multi-speaker sums compress smoothly instead of hard-clipping.
 func sanitizeAndLimit(s float32) float32 {
-	if s != s { // NaN
-		return 0
-	}
-	const knee = 0.95
-	if s > knee {
-		return float32(knee + (1-knee)*math.Tanh(float64(s-knee)/(1-knee)))
-	}
-	if s < -knee {
-		return float32(-knee - (1-knee)*math.Tanh(float64(-s-knee)/(1-knee)))
-	}
-	return s
+	return pcm.SoftClipSample(s)
 }
