@@ -7,6 +7,7 @@ import (
 	"github.com/banditmoscow1337/moho"
 	"github.com/banditmoscow1337/moho/dsp"
 	"github.com/banditmoscow1337/moho/engine"
+	"github.com/banditmoscow1337/moho/spatial"
 )
 
 type stubBackend struct{}
@@ -67,6 +68,62 @@ func ExampleNewWithBackend() {
 	}
 	eng.FadeOutAndStop(vid, 10*time.Millisecond)
 	fmt.Println(vid > 0, len(eng.Update()) == 0)
+	// Output:
+	// true true
+}
+
+func ExampleEngine_PlayLiveStream() {
+	eng, err := engine.NewWithBackend(&stubBackend{}, engine.WithSampleRate(48000))
+	if err != nil {
+		panic(err)
+	}
+	defer eng.Close()
+
+	proxBus, err := eng.CreateBus(engine.BusConfig{Name: "VoiceProximity", Parent: engine.MasterBus, Gain: 1.0})
+	if err != nil {
+		panic(err)
+	}
+	radioBus, err := eng.CreateBus(engine.BusConfig{Name: "VoiceRadio", Parent: engine.MasterBus, Gain: 0.9})
+	if err != nil {
+		panic(err)
+	}
+	if err := eng.AddEffect(radioBus, dsp.NewSVF(eng.SampleRate(), dsp.BandPass, 1400, 1.4, 0)); err != nil {
+		panic(err)
+	}
+	if err := eng.AddEffect(radioBus, dsp.NewDistortion(eng.SampleRate(), dsp.DistortionConfig{
+		Drive:            5.0,
+		Curve:            dsp.DistAsymmetric,
+		DownsampleFactor: 4,
+		BitDepth:         8,
+		Wet:              0.7,
+	})); err != nil {
+		panic(err)
+	}
+
+	// Compute 3D spatial parameters for a teammate 4 m to the right.
+	listener := spatial.DefaultListener()
+	source := spatial.DefaultSource()
+	source.Position = [3]float32{4, 0, -2}
+	sr := spatial.Compute(listener, source, spatial.DefaultEnvironment(), eng.SampleRate())
+
+	ring := moho.NewFramedPCMRing(4096, 4)
+	params := engine.DefaultPlayParams()
+	params.Bus = proxBus
+	params.HasExplicitPan = true
+	params.PanL = float64(sr.GainL)
+	params.PanR = float64(sr.GainR)
+	params.LowPassCutoffHz = float64(sr.LowPassCutoffHz)
+	params.ITDLeftSamples = sr.DelaySamplesL
+	params.ITDRightSamples = sr.DelaySamplesR
+
+	vid, err := eng.PlayLiveStream(48000, 1, &ring, params)
+	if err != nil {
+		panic(err)
+	}
+
+	// Dynamically reroute teammate voice from 3D proximity to walkie-talkie radio.
+	err = eng.SetVoiceBus(vid, radioBus)
+	fmt.Println(vid > 0, err == nil)
 	// Output:
 	// true true
 }

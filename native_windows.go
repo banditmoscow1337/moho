@@ -465,21 +465,26 @@ func (d *wasapiDevice) session(stop <-chan struct{}, signal func(error)) error {
 		}
 		defer in.close()
 	}
-	out, err := d.openStream(enum, d.config.OutputID, 0)
-	if err != nil {
-		signal(err)
-		return err
+	var out wasapiStream
+	if !d.config.CaptureOnly {
+		out, err = d.openStream(enum, d.config.OutputID, 0)
+		if err != nil {
+			signal(err)
+			return err
+		}
+		defer out.close()
 	}
-	defer out.close()
 	if !d.config.PlaybackOnly {
 		if err = winOK(winCall(in.client, 10), "capture Start"); err != nil {
 			signal(err)
 			return err
 		}
 	}
-	if err = winOK(winCall(out.client, 10), "render Start"); err != nil {
-		signal(err)
-		return err
+	if !d.config.CaptureOnly {
+		if err = winOK(winCall(out.client, 10), "render Start"); err != nil {
+			signal(err)
+			return err
+		}
 	}
 	var defaultIn, defaultOut string
 	if !d.config.PlaybackOnly && d.config.InputID == "" {
@@ -489,7 +494,7 @@ func (d *wasapiDevice) session(stop <-chan struct{}, signal func(error)) error {
 			return err
 		}
 	}
-	if d.config.OutputID == "" {
+	if !d.config.CaptureOnly && d.config.OutputID == "" {
 		defaultOut, err = d.defaultEndpointID(enum, 0)
 		if err != nil {
 			signal(err)
@@ -508,7 +513,13 @@ func (d *wasapiDevice) session(stop <-chan struct{}, signal func(error)) error {
 		q = &captureQueue{data: make([]byte, frames*frameBytes*5), frameBytes: frameBytes}
 		silence = make([]byte, len(q.data))
 	}
-	input, output := make([]byte, frames*int(d.config.Channels)*4), make([]byte, frames*int(d.config.Channels)*4)
+	var input, output []byte
+	if !d.config.PlaybackOnly {
+		input = make([]byte, frames*int(d.config.Channels)*4)
+	}
+	if !d.config.CaptureOnly {
+		output = make([]byte, frames*int(d.config.Channels)*4)
+	}
 	pollInterval := min(time.Duration(d.config.PeriodMillis)*time.Millisecond/2, 5*time.Millisecond)
 	if pollInterval < time.Millisecond {
 		pollInterval = time.Millisecond
@@ -525,8 +536,15 @@ func (d *wasapiDevice) session(stop <-chan struct{}, signal func(error)) error {
 				return err
 			}
 		}
-		if err = d.render(out, q, input, output, frames); err != nil {
-			return err
+		if d.config.CaptureOnly {
+			for q.available() >= len(input) {
+				q.pop(input)
+				d.callback(nil, input, uint32(frames))
+			}
+		} else {
+			if err = d.render(out, q, input, output, frames); err != nil {
+				return err
+			}
 		}
 		if time.Now().After(nextCheck) {
 			nextCheck = time.Now().Add(time.Second)

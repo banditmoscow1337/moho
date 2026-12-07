@@ -247,19 +247,22 @@ func (b *coreAudioBackend) openStreams(c DeviceConfig) (pcmStream, pcmStream, er
 			return nil, nil, err
 		}
 	}
-	outID, err := b.deviceID(c.OutputID, macDefaultOutput)
-	if err != nil {
-		if in != nil {
-			_ = in.close()
+	var out pcmStream
+	if !c.CaptureOnly {
+		outID, err := b.deviceID(c.OutputID, macDefaultOutput)
+		if err != nil {
+			if in != nil {
+				_ = in.close()
+			}
+			return nil, nil, err
 		}
-		return nil, nil, err
-	}
-	out, err := b.openUnit(c, outID, true)
-	if err != nil {
-		if in != nil {
-			_ = in.close()
+		out, err = b.openUnit(c, outID, true)
+		if err != nil {
+			if in != nil {
+				_ = in.close()
+			}
+			return nil, nil, err
 		}
-		return nil, nil, err
 	}
 	return in, out, nil
 }

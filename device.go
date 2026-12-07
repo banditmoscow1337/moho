@@ -20,6 +20,9 @@ type DeviceConfig struct {
 	PeriodMillis uint32
 	// PlaybackOnly opens an output without requiring a capture device.
 	PlaybackOnly bool
+	// CaptureOnly opens an input without requiring a playback device.
+	// Mutually exclusive with PlaybackOnly.
+	CaptureOnly bool
 	// AppName identifies the application to OS audio servers (e.g. PulseAudio).
 	// Defaults to "moho" when empty.
 	AppName string
@@ -38,7 +41,7 @@ type DeviceConfig struct {
 // callbacks before [Device.Stop] or [Device.Close] returns.
 type DataCallback func(output, input []byte, frameCount uint32)
 
-// Device represents an opened audio stream pair (or playback-only stream).
+// Device represents an opened audio stream pair (or playback-only / capture-only stream).
 // Implementations must guarantee that all [DataCallback] invocations have
 // completed before Stop or Close returns.
 type Device interface {

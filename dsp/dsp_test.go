@@ -496,6 +496,8 @@ func TestAllProcessorsStabilityNaNAndSilence(t *testing.T) {
 		{"Reverb", NewReverb(sr, PresetHall)},
 		{"Compressor", NewCompressor(sr, DefaultCompressorConfig())},
 		{"Limiter", NewLimiter(sr, DefaultLimiterConfig())},
+		{"Distortion", NewDistortion(sr, DistortionConfig{Drive: 8, Curve: DistAsymmetric, DownsampleFactor: 4, BitDepth: 8, Wet: 1.0})},
+		{"NoiseGate", NewNoiseGate(sr, DefaultNoiseGateConfig())},
 	}
 
 	l := make([]float32, blockSize)
@@ -579,6 +581,18 @@ func TestZeroAllocsProcess(t *testing.T) {
 			p := NewLimiter(sr, DefaultLimiterConfig())
 			if allocs := testing.AllocsPerRun(100, func() { p.Process(l, r) }); allocs != 0 {
 				t.Errorf("Limiter.Process allocs = %v, want 0", allocs)
+			}
+		}},
+		{"Distortion", func() {
+			p := NewDistortion(sr, DistortionConfig{Drive: 6, Curve: DistSoftClip, DownsampleFactor: 4, BitDepth: 8, Wet: 0.8})
+			if allocs := testing.AllocsPerRun(100, func() { p.Process(l, r) }); allocs != 0 {
+				t.Errorf("Distortion.Process allocs = %v, want 0", allocs)
+			}
+		}},
+		{"NoiseGate", func() {
+			p := NewNoiseGate(sr, DefaultNoiseGateConfig())
+			if allocs := testing.AllocsPerRun(100, func() { p.Process(l, r) }); allocs != 0 {
+				t.Errorf("NoiseGate.Process allocs = %v, want 0", allocs)
 			}
 		}},
 	}
@@ -666,6 +680,20 @@ func BenchmarkLimiter(b *testing.B) {
 	benchmarkProcessor(b, NewLimiter(48000, DefaultLimiterConfig()))
 }
 
+func BenchmarkDistortion(b *testing.B) {
+	benchmarkProcessor(b, NewDistortion(48000, DistortionConfig{
+		Drive:            6.0,
+		Curve:            DistSoftClip,
+		DownsampleFactor: 4,
+		BitDepth:         8,
+		Wet:              0.8,
+	}))
+}
+
+func BenchmarkNoiseGate(b *testing.B) {
+	benchmarkProcessor(b, NewNoiseGate(48000, DefaultNoiseGateConfig()))
+}
+
 func TestProcessorsSetParam(t *testing.T) {
 	sv := NewSVF(48000, LowPass, 1000, DefaultQ, 0)
 	sv.SetParam(ParamFilterCutoff, 2500)
@@ -726,6 +754,28 @@ func TestProcessorsSetParam(t *testing.T) {
 		t.Fatalf("Reverb SetParam mismatch: %+v", rcfg)
 	}
 
+	dist := NewDistortion(48000, DefaultDistortionConfig())
+	dist.SetParam(ParamDistDrive, 10.0)
+	dist.SetParam(ParamDistWet, 0.65)
+	dist.SetParam(ParamDistDownsample, 6.0)
+	dist.SetParam(ParamDistBitDepth, 8.0)
+	distCfg := dist.Config()
+	if math.Abs(distCfg.Drive-10.0) > 1e-6 || math.Abs(distCfg.Wet-0.65) > 1e-6 ||
+		distCfg.DownsampleFactor != 6 || distCfg.BitDepth != 8 {
+		t.Fatalf("Distortion SetParam mismatch: %+v", distCfg)
+	}
+
+	gate := NewNoiseGate(48000, DefaultNoiseGateConfig())
+	gate.SetParam(ParamGateThresholdDB, -36.0)
+	gate.SetParam(ParamGateHysteresisDB, 6.0)
+	gate.SetParam(ParamGateHoldMs, 100.0)
+	gate.SetParam(ParamGateReleaseMs, 150.0)
+	gateCfg := gate.Config()
+	if gateCfg.ThresholdDB != -36.0 || gateCfg.HysteresisDB != 6.0 ||
+		gateCfg.HoldMs != 100.0 || gateCfg.ReleaseMs != 150.0 {
+		t.Fatalf("NoiseGate SetParam mismatch: %+v", gateCfg)
+	}
+
 	allocs := testing.AllocsPerRun(100, func() {
 		sv.SetParam(ParamFilterCutoff, 1200)
 		bq.SetParam(ParamFilterCutoff, 1200)
@@ -733,8 +783,175 @@ func TestProcessorsSetParam(t *testing.T) {
 		comp.SetParam(ParamCompThresholdDB, -20)
 		lim.SetParam(ParamLimiterCeilingDB, -1)
 		rev.SetParam(ParamReverbWet, 0.4)
+		dist.SetParam(ParamDistDrive, 5.0)
+		gate.SetParam(ParamGateThresholdDB, -40.0)
 	})
 	if allocs != 0 {
 		t.Fatalf("SetParam allocs = %v, want 0", allocs)
+	}
+}
+
+func TestDistortionCurvesDownsampleAndBitcrush(t *testing.T) {
+	const sr = 48000
+
+	// 1. All three curves stay bounded in [-1, +1] under heavy drive and preserve silence.
+	for _, curve := range []DistortionCurve{DistSoftClip, DistHardClip, DistAsymmetric} {
+		d := NewDistortion(sr, DistortionConfig{
+			Drive:            12.0,
+			Curve:            curve,
+			DownsampleFactor: 1,
+			BitDepth:         0,
+			Wet:              1.0,
+		})
+		l := make([]float32, 480)
+		r := make([]float32, 480)
+		fillSine(l, sr, 440, 0.8, 0)
+		fillSine(r, sr, 440, 0.8, 0)
+		d.Process(l, r)
+		assertFiniteAndNoDenormals(t, curve.String()+"-L", l)
+		for i, s := range l {
+			if s > 1.0001 || s < -1.0001 {
+				t.Fatalf("%s exceeded [-1, +1] at [%d]: %v", curve, i, s)
+			}
+		}
+		// Zero input produces zero output (no DC offset).
+		zeroL := make([]float32, 64)
+		zeroR := make([]float32, 64)
+		d.Reset()
+		d.Process(zeroL, zeroR)
+		if rms64(zeroL) != 0 {
+			t.Fatalf("%s produced non-zero output on silence: rms=%v", curve, rms64(zeroL))
+		}
+	}
+
+	// 2. Asymmetric curve differs between positive and negative half-cycles.
+	asym := NewDistortion(sr, DistortionConfig{Drive: 4.0, Curve: DistAsymmetric, Wet: 1.0})
+	al := []float32{0.5, -0.5}
+	ar := []float32{0.5, -0.5}
+	asym.Process(al, ar)
+	if math.Abs(float64(al[0])+float64(al[1])) < 0.05 {
+		t.Fatalf("DistAsymmetric was unexpectedly symmetric: +0.5->%v, -0.5->%v", al[0], al[1])
+	}
+
+	// 3. DownsampleFactor holds each sample for N frames.
+	ds := NewDistortion(sr, DistortionConfig{Drive: 1.0, Curve: DistHardClip, DownsampleFactor: 4, Wet: 1.0})
+	dl := make([]float32, 16)
+	dr := make([]float32, 16)
+	for i := range dl {
+		dl[i] = float32(i) * 0.05
+		dr[i] = dl[i]
+	}
+	ds.Process(dl, dr)
+	for group := 0; group < 16; group += 4 {
+		for k := 1; k < 4; k++ {
+			if dl[group+k] != dl[group] {
+				t.Fatalf("DownsampleFactor=4 failed to hold at [%d]=%v vs [%d]=%v", group+k, dl[group+k], group, dl[group])
+			}
+		}
+	}
+
+	// 4. BitDepth quantizes output onto discrete steps (4-bit -> 1/8 steps).
+	bc := NewDistortion(sr, DistortionConfig{Drive: 1.0, Curve: DistHardClip, BitDepth: 4, Wet: 1.0})
+	bl := []float32{0.31, -0.44, 0.72, 0.19}
+	br := []float32{0.31, -0.44, 0.72, 0.19}
+	bc.Process(bl, br)
+	for i, s := range bl {
+		scaled := float64(s) * 8.0
+		if math.Abs(scaled-math.Round(scaled)) > 1e-5 {
+			t.Fatalf("BitDepth=4 sample[%d]=%v not quantized to 1/8 grid", i, s)
+		}
+	}
+
+	// 5. Wet=0 passes dry signal unchanged.
+	dry := NewDistortion(sr, DistortionConfig{Drive: 15.0, Curve: DistHardClip, DownsampleFactor: 8, BitDepth: 4, Wet: 0.0})
+	inL := []float32{0.25, -0.35, 0.5, -0.1}
+	inR := []float32{0.25, -0.35, 0.5, -0.1}
+	want := append([]float32(nil), inL...)
+	dry.Process(inL, inR)
+	for i := range want {
+		if math.Abs(float64(inL[i]-want[i])) > 1e-6 {
+			t.Fatalf("Wet=0 altered sample[%d]: got %v want %v", i, inL[i], want[i])
+		}
+	}
+}
+
+func TestNoiseGateHysteresisHoldFloorAndVAD(t *testing.T) {
+	const sr = 48000
+	const block = 480 // 10 ms
+
+	// Threshold -30 dB, Hysteresis 6 dB (close at -36 dB), Hold 50 ms, Release 40 ms, Floor -Inf.
+	g := NewNoiseGate(sr, NoiseGateConfig{
+		ThresholdDB:  -30.0,
+		HysteresisDB: 6.0,
+		AttackMs:     1.0,
+		HoldMs:       50.0,
+		ReleaseMs:    40.0,
+		FloorDB:      math.Inf(-1),
+	})
+
+	l := make([]float32, block)
+	r := make([]float32, block)
+
+	// 1. Quiet signal (-45 dBFS, well below -30 dB) stays gated and muted (-Inf floor).
+	quietAmp := dbToLinear(-45.0) * math.Sqrt2
+	for b := range 5 {
+		fillSine(l, sr, 440, quietAmp, b*block)
+		fillSine(r, sr, 440, quietAmp, b*block)
+		g.Process(l, r)
+	}
+	if g.IsOpen() {
+		t.Fatal("gate opened on -45 dBFS signal below -30 dB threshold")
+	}
+	if rms64(l) > 1e-6 {
+		t.Fatalf("closed gate with -Inf floor leaked RMS=%v", rms64(l))
+	}
+
+	// 2. Loud speech signal (-12 dBFS) opens gate and reports atomic RMS + IsOpen.
+	loudAmp := dbToLinear(-12.0) * math.Sqrt2
+	for b := range 5 {
+		fillSine(l, sr, 440, loudAmp, b*block)
+		fillSine(r, sr, 440, loudAmp, b*block)
+		g.Process(l, r)
+	}
+	if !g.IsOpen() {
+		t.Fatal("gate did not open on -12 dBFS signal")
+	}
+	if rms := g.RMS(); rms < 0.15 {
+		t.Fatalf("gate RMS on -12 dBFS = %v, want >= 0.15", rms)
+	}
+	if outRMS := rms64(l); outRMS < 0.2 {
+		t.Fatalf("open gate output RMS = %v, want >= 0.2", outRMS)
+	}
+
+	// 3. Hysteresis band (-33 dBFS: below -30 dB open, above -36 dB close) keeps gate open.
+	midAmp := dbToLinear(-33.0) * math.Sqrt2
+	for b := range 10 {
+		fillSine(l, sr, 440, midAmp, b*block)
+		fillSine(r, sr, 440, midAmp, b*block)
+		g.Process(l, r)
+	}
+	if !g.IsOpen() {
+		t.Fatal("gate chattered closed inside hysteresis band (-33 dBFS between -30 and -36 dB)")
+	}
+
+	// 4. Drop to silence: stays open during 50 ms hold (first 30 ms), then closes after hold + release.
+	for range 3 {
+		clear(l)
+		clear(r)
+		g.Process(l, r)
+	}
+	if !g.IsOpen() {
+		t.Fatal("gate closed prematurely during 50 ms hold window")
+	}
+	for range 30 {
+		clear(l)
+		clear(r)
+		g.Process(l, r)
+	}
+	if g.IsOpen() {
+		t.Fatal("gate stayed open after hold + release expired on silence")
+	}
+	if rms := g.RMS(); rms > 1e-4 {
+		t.Fatalf("gate RMS after 330 ms silence = %v, want ~0", rms)
 	}
 }

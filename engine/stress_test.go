@@ -134,6 +134,35 @@ func TestStress128VoicesStealingStreamingAndConcurrentClose(t *testing.T) {
 		}
 	}
 
+	// Start a live-stream voice fed concurrently (simulating VoIP PeerSink).
+	liveRing := moho.NewFramedPCMRing(4096, 4)
+	liveParams := DefaultPlayParams()
+	liveParams.Bus = sfx
+	liveParams.Protected = true
+	if _, err := eng.PlayLiveStream(48000, 1, &liveRing, liveParams); err != nil {
+		t.Fatalf("PlayLiveStream: %v", err)
+	}
+	liveStop := make(chan struct{})
+	var liveWG sync.WaitGroup
+	liveWG.Add(1)
+	go func() {
+		defer liveWG.Done()
+		chunk := make([]byte, 480*4)
+		for i := range 480 {
+			s := float32(0.15 * math.Sin(2.0*math.Pi*330.0*float64(i)/48000.0))
+			binary.LittleEndian.PutUint32(chunk[i*4:], math.Float32bits(s))
+		}
+		for {
+			select {
+			case <-liveStop:
+				return
+			default:
+				_ = liveRing.WriteBytes(chunk)
+				time.Sleep(500 * time.Microsecond)
+			}
+		}
+	}()
+
 	listener := spatial.DefaultListener()
 	env := spatial.DefaultEnvironment()
 
@@ -165,6 +194,7 @@ func TestStress128VoicesStealingStreamingAndConcurrentClose(t *testing.T) {
 				p.LowPassCutoffHz = float64(sr.LowPassCutoffHz)
 				p.ITDLeftSamples = sr.DelaySamplesL
 				p.ITDRightSamples = sr.DelaySamplesR
+				p.StartFrame = (iter * 137) % buf.Frames()
 				p.Loop = iter%3 == 0
 
 				if vid, playErr := eng.Play(buf, p); playErr == nil {
@@ -180,6 +210,14 @@ func TestStress128VoicesStealingStreamingAndConcurrentClose(t *testing.T) {
 						ITDLeft:    sr.DelaySamplesL,
 						ITDRight:   sr.DelaySamplesR,
 					}, 5*time.Millisecond)
+					if iter%4 == 0 {
+						_ = eng.SetVoiceBus(vid, sfx)
+						eng.SetVoicePriority(vid, float32(iter%12))
+					}
+					if iter%7 == 0 {
+						eng.SetVoicePaused(vid, true)
+						eng.SetVoicePaused(vid, false)
+					}
 				}
 				if len(ids) > 8 && iter%5 == 0 {
 					eng.FadeOutAndStop(ids[0], 5*time.Millisecond)
@@ -198,6 +236,8 @@ func TestStress128VoicesStealingStreamingAndConcurrentClose(t *testing.T) {
 	if err := eng.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+	close(liveStop)
+	liveWG.Wait()
 	wg.Wait()
 
 	callbackErr.Lock()

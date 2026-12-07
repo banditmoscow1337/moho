@@ -88,3 +88,76 @@ func TestDSP10sImpulse30sSilenceStability(t *testing.T) {
 		t.Fatalf("DSP chain failed to decay after 30s of silence: finalTailPeak = %e", finalTailPeak)
 	}
 }
+
+// TestDistortionAndNoiseGateExtremeStability verifies that Distortion and
+// NoiseGate produce zero NaN/Inf/denormals and never stick their envelopes
+// under extreme spikes, NaN/Inf bursts, and subsequent silence.
+func TestDistortionAndNoiseGateExtremeStability(t *testing.T) {
+	const sr = 48000
+	const block = 480 // 10 ms
+
+	dist := NewDistortion(sr, DistortionConfig{
+		Drive:            20.0,
+		Curve:            DistAsymmetric,
+		DownsampleFactor: 8,
+		BitDepth:         6,
+		Wet:              1.0,
+		OutputGainDB:     0.0,
+	})
+	gate := NewNoiseGate(sr, NoiseGateConfig{
+		ThresholdDB:  -42.0,
+		HysteresisDB: 4.0,
+		AttackMs:     2.0,
+		HoldMs:       60.0,
+		ReleaseMs:    80.0,
+		FloorDB:      -60.0,
+	})
+
+	l := make([]float32, block)
+	r := make([]float32, block)
+
+	// Extreme alternating spikes (+24 dBFS, NaN, +/-Inf, subnormals).
+	extreme := float32(dbToLinear(24.0))
+	for b := range 200 {
+		for i := range block {
+			switch (b + i) % 7 {
+			case 0:
+				l[i] = extreme
+				r[i] = -extreme
+			case 1:
+				l[i] = float32(math.NaN())
+				r[i] = float32(math.Inf(1))
+			case 2:
+				l[i] = float32(math.Inf(-1))
+				r[i] = 1e-35
+			default:
+				l[i] = 0.5
+				r[i] = -0.5
+			}
+		}
+		gate.Process(l, r)
+		dist.Process(l, r)
+		assertFiniteAndNoDenormals(t, "extreme-L", l)
+		assertFiniteAndNoDenormals(t, "extreme-R", r)
+	}
+
+	// 5 seconds of silence: gate must close cleanly (no stuck envelope) and RMS decay to ~0.
+	for range 500 {
+		clear(l)
+		clear(r)
+		gate.Process(l, r)
+		dist.Process(l, r)
+		assertFiniteAndNoDenormals(t, "silence-L", l)
+		assertFiniteAndNoDenormals(t, "silence-R", r)
+	}
+
+	if gate.IsOpen() {
+		t.Fatal("NoiseGate envelope stuck open after extreme input + 5s silence")
+	}
+	if rms := gate.RMS(); rms > 1e-6 || !isFinite32(rms) {
+		t.Fatalf("NoiseGate RMS failed to decay after extreme input + silence: %v", rms)
+	}
+	if peak := rms64(l); peak > 1e-6 {
+		t.Fatalf("Distortion+NoiseGate output did not decay on silence: %e", peak)
+	}
+}

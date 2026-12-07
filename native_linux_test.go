@@ -79,3 +79,37 @@ func TestALSANullPlaybackWithoutCapture(t *testing.T) {
 		t.Fatal("playback-only device did not drive callbacks")
 	}
 }
+
+func TestALSANullCaptureWithoutPlayback(t *testing.T) {
+	b := &linuxBackend{}
+	if err := b.Init(); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	var calls atomic.Int32
+	d, err := b.Open(DeviceConfig{
+		InputID: "alsa:null", OutputID: "alsa:does-not-exist",
+		SampleRate: 48000, Channels: 1, PeriodMillis: 20, CaptureOnly: true,
+	}, func(out, in []byte, frames uint32) {
+		if out != nil || len(in) != int(frames)*4 {
+			t.Errorf("capture-only PCM buffers: %d, %d", len(out), len(in))
+		}
+		calls.Add(1)
+	})
+	if err == nil {
+		err = d.Start()
+	}
+	if err != nil {
+		if os.Getenv("MOHO_REQUIRE_NATIVE_AUDIO_TEST") == "1" {
+			t.Fatal(err)
+		}
+		t.Skipf("ALSA null PCM unavailable: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() == 0 {
+		t.Fatal("capture-only device did not drive callbacks")
+	}
+}

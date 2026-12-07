@@ -68,7 +68,13 @@ func (b *linuxBackend) Open(c DeviceConfig, callback DataCallback) (Device, erro
 func (b *linuxBackend) openStreams(c DeviceConfig) (pcmStream, pcmStream, error) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	input, output := string(c.InputID), string(c.OutputID)
+	var input, output string
+	if !c.PlaybackOnly {
+		input = string(c.InputID)
+	}
+	if !c.CaptureOnly {
+		output = string(c.OutputID)
+	}
 	var pulseErr error
 	if (strings.HasPrefix(input, "pulse:") || input == "") && (strings.HasPrefix(output, "pulse:") || output == "") && b.pulse != nil {
 		in, out, err := b.pulse.open(c, strings.TrimPrefix(input, "pulse:"), strings.TrimPrefix(output, "pulse:"))
@@ -323,7 +329,7 @@ func (p *pulseAPI) open(c DeviceConfig, input, output string) (pcmStream, pcmStr
 	if playbackStream == "" {
 		playbackStream = "Audio playback"
 	}
-	var in uintptr
+	var in, out uintptr
 	if !c.PlaybackOnly {
 		in = p.newSimple(0, appName+"\x00", 2, inPtr, captureStream+"\x00", &spec, 0, &buffer, &code)
 		runtime.KeepAlive(inName)
@@ -331,19 +337,24 @@ func (p *pulseAPI) open(c DeviceConfig, input, output string) (pcmStream, pcmStr
 			return nil, nil, fmt.Errorf("PulseAudio capture failed (%d)", code)
 		}
 	}
-	out := p.newSimple(0, appName+"\x00", 1, outPtr, playbackStream+"\x00", &spec, 0, &buffer, &code)
-	runtime.KeepAlive(outName)
-	if out == 0 {
-		if in != 0 {
-			p.freeSimple(in)
+	if !c.CaptureOnly {
+		out = p.newSimple(0, appName+"\x00", 1, outPtr, playbackStream+"\x00", &spec, 0, &buffer, &code)
+		runtime.KeepAlive(outName)
+		if out == 0 {
+			if in != 0 {
+				p.freeSimple(in)
+			}
+			return nil, nil, fmt.Errorf("PulseAudio playback failed (%d)", code)
 		}
-		return nil, nil, fmt.Errorf("PulseAudio playback failed (%d)", code)
 	}
-	var capture pcmStream
+	var capture, playback pcmStream
 	if in != 0 {
 		capture = &pulseStream{api: p, handle: in}
 	}
-	return capture, &pulseStream{api: p, handle: out, playback: true}, nil
+	if out != 0 {
+		playback = &pulseStream{api: p, handle: out, playback: true}
+	}
+	return capture, playback, nil
 }
 
 // pulseStream wraps a libpulse-simple handle. libpulse-simple is not safe for
@@ -496,7 +507,7 @@ func (a *alsaAPI) open(c DeviceConfig, input, output string) (pcmStream, pcmStre
 		}
 		return &alsaStream{api: a, handle: pcm, channels: int(c.Channels), playback: stream == 0}, nil
 	}
-	var in *alsaStream
+	var in, out *alsaStream
 	var err error
 	if !c.PlaybackOnly {
 		in, err = open(input, 1)
@@ -504,18 +515,23 @@ func (a *alsaAPI) open(c DeviceConfig, input, output string) (pcmStream, pcmStre
 			return nil, nil, err
 		}
 	}
-	out, err := open(output, 0)
-	if err != nil {
-		if in != nil {
-			_ = in.close()
+	if !c.CaptureOnly {
+		out, err = open(output, 0)
+		if err != nil {
+			if in != nil {
+				_ = in.close()
+			}
+			return nil, nil, err
 		}
-		return nil, nil, err
 	}
-	var capture pcmStream
+	var capture, playback pcmStream
 	if in != nil {
 		capture = in
 	}
-	return capture, out, nil
+	if out != nil {
+		playback = out
+	}
+	return capture, playback, nil
 }
 
 type alsaStream struct {

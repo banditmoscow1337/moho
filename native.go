@@ -72,6 +72,9 @@ func validateDeviceConfig(c DeviceConfig, cb DataCallback) error {
 	if cb == nil || c.SampleRate == 0 || c.Channels == 0 || c.PeriodMillis == 0 {
 		return errors.New("invalid native audio configuration")
 	}
+	if c.PlaybackOnly && c.CaptureOnly {
+		return errors.New("invalid native audio configuration: PlaybackOnly and CaptureOnly are mutually exclusive")
+	}
 	frames := uint64(c.SampleRate) * uint64(c.PeriodMillis) / 1000
 	if frames == 0 || frames*uint64(c.Channels)*4 > math.MaxInt32 {
 		return errors.New("invalid native audio configuration")
@@ -173,6 +176,12 @@ func (q *captureQueue) push(src []byte) {
 	q.used += copy(q.data[q.used:capacity], src)
 }
 
+func (q *captureQueue) available() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.used
+}
+
 func (q *captureQueue) pop(dst []byte) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -199,7 +208,9 @@ func (d *nativeDevice) run(stop <-chan struct{}, done chan<- struct{}, capture, 
 	defer close(done)
 	for {
 		reason := d.pump(stop, capture, playback)
-		_ = playback.close()
+		if playback != nil {
+			_ = playback.close()
+		}
 		if capture != nil {
 			_ = capture.close()
 		}
@@ -255,8 +266,15 @@ func (d *nativeDevice) pump(stop <-chan struct{}, capture, playback pcmStream) e
 	frames := int(uint64(d.config.SampleRate) * uint64(d.config.PeriodMillis) / 1000)
 	frameBytes := int(d.config.Channels) * 4
 	size := frames * frameBytes
-	q := &captureQueue{data: make([]byte, size*4), frameBytes: frameBytes}
-	input, output := make([]byte, size), make([]byte, size)
+	var q *captureQueue
+	var input, output []byte
+	if capture != nil {
+		q = &captureQueue{data: make([]byte, size*4), frameBytes: frameBytes}
+		input = make([]byte, size)
+	}
+	if playback != nil {
+		output = make([]byte, size)
+	}
 	period := time.Duration(d.config.PeriodMillis) * time.Millisecond
 	readDone := make(chan struct{})
 	abort := make(chan struct{})
@@ -333,32 +351,45 @@ func (d *nativeDevice) pump(stop <-chan struct{}, capture, playback pcmStream) e
 		} else {
 			input = nil
 		}
-		clear(output)
+		if playback != nil {
+			clear(output)
+		}
 		d.callback(output, input, uint32(frames))
-		for remaining := output; len(remaining) > 0; {
-			select {
-			case <-stop:
-				return nil
-			default:
-			}
-			n, err := playback.transfer(remaining)
-			if err != nil {
-				return fmt.Errorf("playback transfer: %w", err)
-			}
-			if n < 0 || n > len(remaining) {
-				return errors.New("playback transfer returned invalid byte count")
-			}
-			remaining = remaining[n:]
-			if n == 0 {
-				if !sleepOrStop(2*time.Millisecond, stop, nil) {
+		if playback != nil {
+			for remaining := output; len(remaining) > 0; {
+				select {
+				case <-stop:
 					return nil
+				default:
+				}
+				n, err := playback.transfer(remaining)
+				if err != nil {
+					return fmt.Errorf("playback transfer: %w", err)
+				}
+				if n < 0 || n > len(remaining) {
+					return errors.New("playback transfer returned invalid byte count")
+				}
+				remaining = remaining[n:]
+				if n == 0 {
+					if !sleepOrStop(2*time.Millisecond, stop, nil) {
+						return nil
+					}
 				}
 			}
 		}
 		next = next.Add(period)
 		if delay := time.Until(next); delay > 0 {
-			if !sleepOrStop(delay, stop, nil) {
-				return nil
+			var wake <-chan struct{}
+			if playback == nil && capture != nil {
+				wake = readDone
+			}
+			if !sleepOrStop(delay, stop, wake) {
+				select {
+				case <-stop:
+					return nil
+				default:
+					continue
+				}
 			}
 		} else if d.config.PlaybackOnly && time.Since(next) > 3*period {
 			// Rebuild the safety margin after a long scheduling pause.

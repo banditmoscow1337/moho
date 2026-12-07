@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"sync/atomic"
 
 	"github.com/banditmoscow1337/moho/decode"
 	"github.com/banditmoscow1337/moho/pcm"
@@ -117,4 +118,73 @@ func (e *Engine) Unload(name string) {
 	e.controlMu.Lock()
 	defer e.controlMu.Unlock()
 	delete(e.cache, name)
+}
+
+type decodedReadCloser struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (d *decodedReadCloser) Close() error {
+	var err1, err2 error
+	if rc, ok := d.Reader.(io.Closer); ok {
+		err1 = rc.Close()
+	}
+	if d.closer != nil {
+		err2 = d.closer.Close()
+	}
+	return errors.Join(err1, err2)
+}
+
+// PlayStreamAudio opens an encoded audio stream (WAV, MP3, or Ogg Opus) via
+// opener, detects its [pcm.Format] with [decode.OpenAudio], wraps the decoded
+// PCM reader so closing it closes the underlying [io.ReadCloser], and starts
+// asynchronous streaming playback via [Engine.PlayStream].
+func (e *Engine) PlayStreamAudio(opener func() (io.ReadCloser, error), params PlayParams) (VoiceID, error) {
+	if opener == nil {
+		return 0, errors.New("engine: nil stream opener")
+	}
+	src, err := opener()
+	if err != nil {
+		return 0, err
+	}
+	if src == nil {
+		return 0, errors.New("engine: stream opener returned nil reader")
+	}
+	pcmReader, format, _, _, err := decode.OpenAudio(src)
+	if err != nil {
+		_ = src.Close()
+		return 0, err
+	}
+
+	first := &decodedReadCloser{Reader: pcmReader, closer: src}
+	var firstUsed atomic.Bool
+
+	pcmOpener := func() (io.ReadCloser, error) {
+		if firstUsed.CompareAndSwap(false, true) {
+			return first, nil
+		}
+		nextSrc, err := opener()
+		if err != nil {
+			return nil, err
+		}
+		if nextSrc == nil {
+			return nil, errors.New("engine: stream opener returned nil reader")
+		}
+		nextPCM, _, _, _, err := decode.OpenAudio(nextSrc)
+		if err != nil {
+			_ = nextSrc.Close()
+			return nil, err
+		}
+		return &decodedReadCloser{Reader: nextPCM, closer: nextSrc}, nil
+	}
+
+	id, err := e.PlayStream(format, pcmOpener, params)
+	if err != nil {
+		if firstUsed.CompareAndSwap(false, true) {
+			_ = first.Close()
+		}
+		return 0, err
+	}
+	return id, nil
 }

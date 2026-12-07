@@ -52,8 +52,10 @@ func TestFramedPCMRingAlignment(t *testing.T) {
 }
 
 type mockNativeBackend struct {
-	opens  atomic.Int32
-	writes chan struct{}
+	opens          atomic.Int32
+	writes         chan struct{}
+	capturePattern byte
+	failFirstCap   bool
 }
 
 func (b *mockNativeBackend) Init() error                                      { return nil }
@@ -67,12 +69,17 @@ func (b *mockNativeBackend) openStreams(c DeviceConfig) (pcmStream, pcmStream, e
 		b.opens.Add(1)
 		return nil, &mockNativeStream{playback: true, writes: b.writes}, nil
 	}
+	if c.CaptureOnly {
+		first := b.opens.Add(1) == 1
+		return &mockNativeStream{pattern: b.capturePattern, fail: b.failFirstCap && first}, nil, nil
+	}
 	first := b.opens.Add(1) == 1
 	return &mockNativeStream{}, &mockNativeStream{playback: true, fail: first}, nil
 }
 
 type mockNativeStream struct {
 	playback, fail bool
+	pattern        byte
 	writes         chan struct{}
 }
 
@@ -82,7 +89,13 @@ func (s *mockNativeStream) transfer(buf []byte) (int, error) {
 		return 0, errors.New("device disconnected")
 	}
 	if !s.playback {
-		clear(buf)
+		if s.pattern != 0 {
+			for i := range buf {
+				buf[i] = s.pattern
+			}
+		} else {
+			clear(buf)
+		}
 	} else if s.writes != nil {
 		select {
 		case s.writes <- struct{}{}:
@@ -178,5 +191,96 @@ func TestNativePlaybackPrimesBuffer(t *testing.T) {
 		case <-time.After(250 * time.Millisecond):
 			t.Fatalf("only %d periods submitted before playback pacing", i)
 		}
+	}
+}
+
+func TestNativeCaptureOnly(t *testing.T) {
+	b := &mockNativeBackend{capturePattern: 0x2a}
+	if _, err := b.Open(DeviceConfig{
+		SampleRate: 48000, Channels: 1, PeriodMillis: 20,
+		PlaybackOnly: true, CaptureOnly: true,
+	}, func(_, _ []byte, _ uint32) {}); err == nil {
+		t.Fatal("expected error when both PlaybackOnly and CaptureOnly are set")
+	}
+
+	gotData := make(chan struct{}, 1)
+	var calls atomic.Int32
+	d, err := b.Open(DeviceConfig{
+		SampleRate: 48000, Channels: 1, PeriodMillis: 20, CaptureOnly: true,
+	}, func(out, in []byte, frames uint32) {
+		if out != nil || len(in) != int(frames)*4 {
+			t.Errorf("capture-only buffers: %d output bytes, %d input bytes", len(out), len(in))
+		}
+		calls.Add(1)
+		if len(in) > 0 && in[0] == 0x2a {
+			select {
+			case gotData <- struct{}{}:
+			default:
+			}
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-gotData:
+	case <-time.After(time.Second):
+		t.Fatal("capture-only callback did not receive captured PCM data")
+	}
+	if err := d.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	stopped := calls.Load()
+	time.Sleep(40 * time.Millisecond)
+	if calls.Load() != stopped {
+		t.Fatal("capture-only callback continued after Stop")
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify capture-only reconnect + OnDisconnect without a playback stream.
+	rb := &mockNativeBackend{capturePattern: 0x11, failFirstCap: true}
+	disconnected := make(chan error, 4)
+	var reconnCalls atomic.Int32
+	rd, err := rb.Open(DeviceConfig{
+		SampleRate:   48000,
+		Channels:     1,
+		PeriodMillis: 20,
+		CaptureOnly:  true,
+		OnDisconnect: func(err error) { disconnected <- err },
+	}, func(out, in []byte, frames uint32) {
+		if out != nil || len(in) != int(frames)*4 {
+			t.Errorf("capture-only reconnect buffers: %d output, %d input", len(out), len(in))
+		}
+		reconnCalls.Add(1)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer rd.Close()
+	select {
+	case derr := <-disconnected:
+		if derr == nil {
+			t.Fatal("OnDisconnect received nil error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("capture-only OnDisconnect was not called")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for rb.opens.Load() < 2 || reconnCalls.Load() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("capture-only reconnect failed: opens=%d calls=%d", rb.opens.Load(), reconnCalls.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := rd.Stop(); err != nil {
+		t.Fatal(err)
 	}
 }

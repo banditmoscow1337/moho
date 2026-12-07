@@ -57,6 +57,8 @@ type engineConfig struct {
 	periodMillis   uint32
 	appName        string
 	streamName     string
+	outputID       moho.DeviceID
+	onDisconnect   func(error)
 	limiterCfg     dsp.LimiterConfig
 }
 
@@ -95,6 +97,18 @@ func WithStreamName(name string) Option {
 	return func(c *engineConfig) { c.streamName = name }
 }
 
+// WithOutputDevice selects the playback device opened by the audio backend.
+// An empty [moho.DeviceID] selects the system default output device.
+func WithOutputDevice(id moho.DeviceID) Option {
+	return func(c *engineConfig) { c.outputID = id }
+}
+
+// WithOnDisconnect registers a callback invoked when the active audio device
+// loses its native stream and enters reconnect backoff. Callbacks must not block.
+func WithOnDisconnect(fn func(error)) Option {
+	return func(c *engineConfig) { c.onDisconnect = fn }
+}
+
 // WithMasterLimiter configures the lookahead brickwall limiter on [MasterBus].
 func WithMasterLimiter(cfg dsp.LimiterConfig) Option {
 	return func(c *engineConfig) { c.limiterCfg = cfg }
@@ -112,6 +126,10 @@ type Engine struct {
 	sampleRate     int
 	maxBlockFrames int
 	periodMillis   uint32
+	appName        string
+	streamName     string
+	outputID       moho.DeviceID
+	onDisconnect   func(error)
 
 	cmdRing *cmdring.Ring[cmdring.Command]
 	evRing  *cmdring.Ring[cmdring.Event]
@@ -202,6 +220,10 @@ func NewWithBackend(backend moho.Backend, opts ...Option) (*Engine, error) {
 		sampleRate:     cfg.sampleRate,
 		maxBlockFrames: cfg.maxBlockFrames,
 		periodMillis:   cfg.periodMillis,
+		appName:        cfg.appName,
+		streamName:     cfg.streamName,
+		outputID:       cfg.outputID,
+		onDisconnect:   cfg.onDisconnect,
 		cmdRing:        cmdring.NewCommandRing(defaultRingCapacity),
 		evRing:         cmdring.NewEventRing(defaultRingCapacity),
 		nextBus:        1,
@@ -244,14 +266,7 @@ func NewWithBackend(backend moho.Backend, opts ...Option) (*Engine, error) {
 		_ = backend.Close()
 		return nil, err
 	}
-	device, err := backend.Open(moho.DeviceConfig{
-		SampleRate:         uint32(cfg.sampleRate),
-		Channels:           2,
-		PeriodMillis:       cfg.periodMillis,
-		PlaybackOnly:       true,
-		AppName:            cfg.appName,
-		PlaybackStreamName: cfg.streamName,
-	}, e.callback)
+	device, err := backend.Open(e.deviceConfig(cfg.outputID), e.callback)
 	if err != nil {
 		_ = backend.Close()
 		return nil, err
@@ -269,8 +284,67 @@ func NewWithBackend(backend moho.Backend, opts ...Option) (*Engine, error) {
 	return e, nil
 }
 
+func (e *Engine) deviceConfig(outputID moho.DeviceID) moho.DeviceConfig {
+	return moho.DeviceConfig{
+		OutputID:           outputID,
+		SampleRate:         uint32(e.sampleRate),
+		Channels:           2,
+		PeriodMillis:       e.periodMillis,
+		PlaybackOnly:       true,
+		AppName:            e.appName,
+		PlaybackStreamName: e.streamName,
+		OnDisconnect:       e.onDisconnect,
+	}
+}
+
 // SampleRate returns the engine output sample rate in Hz.
 func (e *Engine) SampleRate() int { return e.sampleRate }
+
+// ListOutputDevices returns the available playback endpoints reported by the
+// underlying audio backend.
+func (e *Engine) ListOutputDevices() ([]moho.DeviceInfo, error) {
+	e.controlMu.Lock()
+	defer e.controlMu.Unlock()
+
+	if e.closed.Load() {
+		return nil, errors.New("engine: closed")
+	}
+	_, playback, err := e.backend.ListDevices()
+	if err != nil {
+		return nil, err
+	}
+	return playback, nil
+}
+
+// SwitchOutputDevice hot-swaps the active playback device without resetting
+// the bus graph, preloaded sound cache, or active voice slots.
+func (e *Engine) SwitchOutputDevice(id moho.DeviceID) error {
+	e.controlMu.Lock()
+	defer e.controlMu.Unlock()
+
+	if e.closed.Load() {
+		return errors.New("engine: closed")
+	}
+	if e.device != nil {
+		_ = e.device.Stop()
+		_ = e.device.Close()
+		e.device = nil
+	}
+	dev, err := e.backend.Open(e.deviceConfig(id), e.callback)
+	if err != nil {
+		return err
+	}
+	if dev == nil {
+		return errors.New("engine: audio backend returned a nil device")
+	}
+	if err := dev.Start(); err != nil {
+		_ = dev.Close()
+		return err
+	}
+	e.device = dev
+	e.outputID = id
+	return nil
+}
 
 // Diagnostics returns cumulative lock-free engine counters.
 func (e *Engine) Diagnostics() Diagnostics {
@@ -711,6 +785,7 @@ func (e *Engine) Play(buf *SoundBuffer, params PlayParams) (VoiceID, error) {
 		hpfHz:           hpfHz,
 		itdL:            params.ITDLeftSamples,
 		itdR:            params.ITDRightSamples,
+		startFrame:      params.StartFrame,
 		loop:            loop,
 		protected:       params.Protected,
 		playDuringPause: params.PlayDuringPause,
@@ -753,7 +828,7 @@ func (e *Engine) PlayStream(format pcm.Format, opener func() (io.ReadCloser, err
 	id := e.nextVoiceID
 	groupID := e.internGroupLocked(params.Group)
 
-	handle := newStreamHandle(format.SampleRate, format.Channels, e.maxBlockFrames)
+	handle := newStreamHandle(format.SampleRate, format.Channels, e.maxBlockFrames, e.sampleRate)
 	e.activeStreams[id] = handle
 
 	e.workers.Add(1)
@@ -787,6 +862,66 @@ func (e *Engine) PlayStream(format pcm.Format, opener func() (io.ReadCloser, err
 	}) {
 		handle.signalStop()
 		delete(e.activeStreams, id)
+		return 0, ErrCommandRingFull
+	}
+	return id, nil
+}
+
+// PlayLiveStream starts low-latency streaming playback fed directly from a
+// caller-owned [moho.PCMRing] containing interleaved float32 LE PCM frames.
+// Unlike [Engine.PlayStream], PlayLiveStream does not spawn a background
+// worker goroutine and never closes ring; the caller retains ownership of ring.
+func (e *Engine) PlayLiveStream(sampleRate, channels int, ring *moho.PCMRing, params PlayParams) (VoiceID, error) {
+	if ring == nil {
+		return 0, errors.New("engine: nil PCM ring")
+	}
+	if sampleRate <= 0 {
+		return 0, errors.New("engine: invalid stream sample rate")
+	}
+	if channels != 1 && channels != 2 {
+		return 0, errors.New("engine: stream channels must be 1 or 2")
+	}
+
+	e.controlMu.Lock()
+	defer e.controlMu.Unlock()
+
+	if e.closed.Load() {
+		return 0, errors.New("engine: closed")
+	}
+	if int(params.Bus) >= MaxBuses || !e.busMeta[params.Bus].active {
+		return 0, ErrInvalidBus
+	}
+
+	gain, pitch, panL, panR, lpfHz, hpfHz, _ := resolvePlayParams(params, nil)
+	e.nextVoiceID++
+	id := e.nextVoiceID
+	groupID := e.internGroupLocked(params.Group)
+
+	handle := newLiveStreamHandle(sampleRate, channels, e.maxBlockFrames, e.sampleRate, ring)
+
+	payload := &playVoicePayload{
+		stream:          handle,
+		groupID:         groupID,
+		priority:        params.Priority,
+		gain:            gain,
+		pitch:           pitch,
+		panL:            panL,
+		panR:            panR,
+		lpfHz:           lpfHz,
+		hpfHz:           hpfHz,
+		itdL:            params.ITDLeftSamples,
+		itdR:            params.ITDRightSamples,
+		protected:       params.Protected,
+		playDuringPause: params.PlayDuringPause,
+		sends:           params.Sends,
+	}
+
+	if !e.pushCmd(cmdring.Command{
+		Kind:    cmdring.CmdPlayVoice,
+		BusID:   uint16(params.Bus),
+		VoiceID: uint64(id),
+		Payload: payload,
+	}) {
 		return 0, ErrCommandRingFull
 	}
 	return id, nil
@@ -877,6 +1012,67 @@ func (e *Engine) SetVoiceParams(id VoiceID, params VoiceParams, ramp time.Durati
 		return
 	}
 	e.pushCmd(cmd)
+}
+
+// SetVoiceBus reroutes an active voice to bus on the audio thread.
+func (e *Engine) SetVoiceBus(id VoiceID, bus BusID) error {
+	if id == 0 {
+		return nil
+	}
+	e.controlMu.Lock()
+	defer e.controlMu.Unlock()
+	if e.closed.Load() {
+		return errors.New("engine: closed")
+	}
+	if int(bus) >= MaxBuses || !e.busMeta[bus].active {
+		return ErrInvalidBus
+	}
+	if !e.pushCmd(cmdring.Command{
+		Kind:    cmdring.CmdSetVoiceBus,
+		VoiceID: uint64(id),
+		BusID:   uint16(bus),
+	}) {
+		return ErrCommandRingFull
+	}
+	return nil
+}
+
+// SetVoicePriority updates the stealing priority of an active voice.
+func (e *Engine) SetVoicePriority(id VoiceID, priority float32) {
+	if id == 0 || math.IsNaN(float64(priority)) {
+		return
+	}
+	e.controlMu.Lock()
+	defer e.controlMu.Unlock()
+	if e.closed.Load() {
+		return
+	}
+	e.pushCmd(cmdring.Command{
+		Kind:    cmdring.CmdSetVoicePriority,
+		VoiceID: uint64(id),
+		F0:      priority,
+	})
+}
+
+// SetVoicePaused pauses or resumes a single active voice with a 5 ms anti-click ramp.
+func (e *Engine) SetVoicePaused(id VoiceID, paused bool) {
+	if id == 0 {
+		return
+	}
+	var flags uint16
+	if paused {
+		flags = 1
+	}
+	e.controlMu.Lock()
+	defer e.controlMu.Unlock()
+	if e.closed.Load() {
+		return
+	}
+	e.pushCmd(cmdring.Command{
+		Kind:    cmdring.CmdSetVoicePaused,
+		VoiceID: uint64(id),
+		Flags:   flags,
+	})
 }
 
 // SetVoiceSend updates an auxiliary send slot [0..MaxAuxSends-1] on an active voice.
@@ -1238,6 +1434,52 @@ func (e *Engine) applyCommand(cmd cmdring.Command, snap *graphSnapshot) {
 		if int(cmd.BusID) < MaxBuses {
 			e.buses[cmd.BusID].paused = cmd.Flags != 0
 		}
+
+	case cmdring.CmdSetVoiceBus:
+		if int(cmd.BusID) >= MaxBuses || !snap.buses[cmd.BusID].active {
+			return
+		}
+		vid := VoiceID(cmd.VoiceID)
+		for i := range e.voices {
+			v := &e.voices[i]
+			if v.active && v.id == vid {
+				v.bus = BusID(cmd.BusID)
+				return
+			}
+		}
+
+	case cmdring.CmdSetVoicePriority:
+		vid := VoiceID(cmd.VoiceID)
+		for i := range e.voices {
+			v := &e.voices[i]
+			if v.active && v.id == vid {
+				v.priority = cmd.F0
+				return
+			}
+		}
+
+	case cmdring.CmdSetVoicePaused:
+		vid := VoiceID(cmd.VoiceID)
+		paused := cmd.Flags != 0
+		rampFrames := int(math.Round(stealFadeMillis * 0.001 * float64(e.sampleRate)))
+		if rampFrames < 1 {
+			rampFrames = 1
+		}
+		for i := range e.voices {
+			v := &e.voices[i]
+			if v.active && v.id == vid {
+				if v.paused == paused {
+					return
+				}
+				v.paused = paused
+				if paused {
+					v.pauseGain.SetTarget(0, rampFrames)
+				} else {
+					v.pauseGain.SetTarget(1, rampFrames)
+				}
+				return
+			}
+		}
 	}
 }
 
@@ -1367,6 +1609,9 @@ func (e *Engine) renderVoice(v *voiceSlot, n int, snap *graphSnapshot) {
 	if e.buses[v.bus].paused && !v.playDuringPause {
 		return
 	}
+	if v.paused && !v.pauseGain.Active() {
+		return
+	}
 
 	tmpL := e.voiceTmpL[:n]
 	tmpR := e.voiceTmpR[:n]
@@ -1402,6 +1647,15 @@ func (e *Engine) renderVoice(v *voiceSlot, n int, snap *graphSnapshot) {
 
 	// Per-voice ITD binaural micro-delay.
 	v.itd.process(wL, wR)
+
+	// Per-voice pause anti-click ramp (5 ms fade-out/fade-in).
+	if v.pauseGain.Active() {
+		for i := range written {
+			pg := v.pauseGain.Next()
+			wL[i] *= pg
+			wR[i] *= pg
+		}
+	}
 
 	// Pre-fader voice aux sends.
 	for s := range MaxAuxSends {
@@ -1552,13 +1806,10 @@ func (e *Engine) renderStreamVoice(v *voiceSlot, dstL, dstR []float32) (int, boo
 			sh.signalWake()
 		}
 
-		if gotFrames < len(dstL) {
-			if sh.eof.Load() && sh.ring.Len() == 0 {
-				return gotFrames, true
-			}
-			e.streamStarves.Add(1)
+		if gotFrames < len(dstL) && !sh.live && sh.eof.Load() && sh.ring.Len() == 0 {
+			return gotFrames, true
 		}
-		return gotFrames, false
+		return e.finishStreamBlock(sh, dstL, dstR, gotFrames, len(dstL))
 	}
 
 	// Compact already-consumed staged frames while keeping 1 history sample for Hermite y0.
@@ -1602,7 +1853,7 @@ func (e *Engine) renderStreamVoice(v *voiceSlot, dstL, dstR []float32) (int, boo
 		sh.signalWake()
 	}
 
-	atEOF := sh.eof.Load() && sh.ring.Len() == 0
+	atEOF := !sh.live && sh.eof.Load() && sh.ring.Len() == 0
 	if atEOF {
 		if sh.bufLen == 0 || sh.bufPos >= float64(sh.bufLen) {
 			return 0, true
@@ -1630,8 +1881,7 @@ func (e *Engine) renderStreamVoice(v *voiceSlot, dstL, dstR []float32) (int, boo
 		i := int(pos)
 		if i+2 >= bufLen {
 			sh.bufPos = pos
-			e.streamStarves.Add(1)
-			return f, false
+			return e.finishStreamBlock(sh, dstL, dstR, f, n)
 		}
 		t := float32(pos - float64(i))
 		i0 := i - 1
@@ -1651,7 +1901,84 @@ func (e *Engine) renderStreamVoice(v *voiceSlot, dstL, dstR []float32) (int, boo
 		pos += baseRatio * p
 	}
 	sh.bufPos = pos
-	return n, false
+	return e.finishStreamBlock(sh, dstL, dstR, n, n)
+}
+
+// finishStreamBlock applies 4 ms anti-click fade-out on stream underrun and
+// 4 ms fade-in when data resumes, incrementing streamStarves on underrun.
+func (e *Engine) finishStreamBlock(sh *streamHandle, dstL, dstR []float32, got, n int) (int, bool) {
+	if got > 0 {
+		if sh.inUnderrun {
+			sh.inUnderrun = false
+			sh.fadeOutRem = 0
+			sh.fadeInRem = sh.fadeFrames
+		}
+		if sh.fadeInRem > 0 {
+			fadeTotal := float32(sh.fadeFrames)
+			for i := 0; i < got && sh.fadeInRem > 0; i++ {
+				done := fadeTotal - float32(sh.fadeInRem) + 1
+				g := done / fadeTotal
+				dstL[i] *= g
+				dstR[i] *= g
+				sh.fadeInRem--
+			}
+		}
+		sh.lastL = dstL[got-1]
+		sh.lastR = dstR[got-1]
+		if got >= n {
+			return got, false
+		}
+		e.streamStarves.Add(1)
+		sh.inUnderrun = true
+		sh.fadeInRem = 0
+		if sh.lastL != 0 || sh.lastR != 0 {
+			sh.fadeOutRem = sh.fadeFrames
+		} else {
+			sh.fadeOutRem = 0
+		}
+		written := got
+		fadeTotal := float32(sh.fadeFrames)
+		for written < n && sh.fadeOutRem > 0 {
+			sh.fadeOutRem--
+			g := float32(sh.fadeOutRem) / fadeTotal
+			dstL[written] = sh.lastL * g
+			dstR[written] = sh.lastR * g
+			written++
+		}
+		if sh.fadeOutRem == 0 {
+			sh.lastL = 0
+			sh.lastR = 0
+		}
+		return written, false
+	}
+
+	e.streamStarves.Add(1)
+	if !sh.inUnderrun {
+		sh.inUnderrun = true
+		sh.fadeInRem = 0
+		if sh.lastL != 0 || sh.lastR != 0 {
+			sh.fadeOutRem = sh.fadeFrames
+		} else {
+			sh.fadeOutRem = 0
+		}
+	}
+	if sh.fadeOutRem == 0 {
+		return 0, false
+	}
+	written := 0
+	fadeTotal := float32(sh.fadeFrames)
+	for written < n && sh.fadeOutRem > 0 {
+		sh.fadeOutRem--
+		g := float32(sh.fadeOutRem) / fadeTotal
+		dstL[written] = sh.lastL * g
+		dstR[written] = sh.lastR * g
+		written++
+	}
+	if sh.fadeOutRem == 0 {
+		sh.lastL = 0
+		sh.lastR = 0
+	}
+	return written, false
 }
 
 func addPlanar(dstL, dstR, srcL, srcR []float32) {

@@ -23,6 +23,9 @@ const (
 	CmdSetBusSend
 	CmdSetEffectParam
 	CmdSetBusPaused
+	CmdSetVoiceBus
+	CmdSetVoicePriority
+	CmdSetVoicePaused
 )
 
 // Command is a fixed-size control message (~88 bytes) transferred from the game

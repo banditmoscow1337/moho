@@ -28,8 +28,9 @@ const (
 	// high-pass SVF is bypassed.
 	HighPassBypassHz = 20.0
 
-	stealFadeMillis = 5.0
-	streamRingFrames = 8192 // ~170 ms @ 48 kHz per streaming voice
+	stealFadeMillis    = 5.0
+	underrunFadeMillis = 4.0
+	streamRingFrames   = 8192 // ~170 ms @ 48 kHz per streaming voice
 )
 
 // SoundBuffer holds pre-decoded planar float32 PCM data for zero-allocation
@@ -133,6 +134,7 @@ type PlayParams struct {
 	HighPassCutoffHz float64 // <= 20 Hz bypasses per-voice HPF.
 	ITDLeftSamples   float32 // 0..48 samples.
 	ITDRightSamples  float32 // 0..48 samples.
+	StartFrame       int // Initial PCM frame offset for static SoundBuffer playback.
 	Loop             bool
 	LoopStartFrame   int
 	LoopEndFrame     int
@@ -271,7 +273,9 @@ func (d *itdDelay) process(left, right []float32) {
 // streamHandle bridges a background streaming worker goroutine and the
 // real-time audio callback via lock-free moho.PCMRing (zero shared mutex).
 type streamHandle struct {
-	ring       moho.PCMRing
+	ring       *moho.PCMRing
+	ownedRing  moho.PCMRing // backing storage for non-live streams
+	live       bool
 	channels   int
 	sampleRate int
 	eof        atomic.Bool
@@ -283,10 +287,25 @@ type streamHandle struct {
 	bufR       []float32 // nil for mono streams
 	bufLen     int
 	bufPos     float64
+	// Audio-callback-only underrun anti-click fade state.
+	lastL      float32
+	lastR      float32
+	fadeFrames int
+	fadeOutRem int
+	fadeInRem  int
+	inUnderrun bool
 	err        atomic.Pointer[error]
 }
 
-func newStreamHandle(sampleRate, channels, maxBlockFrames int) *streamHandle {
+func streamFadeFrames(outputRate int) int {
+	f := int(math.Round(underrunFadeMillis * 0.001 * float64(outputRate)))
+	if f < 1 {
+		f = 1
+	}
+	return f
+}
+
+func newStreamHandle(sampleRate, channels, maxBlockFrames, outputRate int) *streamHandle {
 	if channels != 2 {
 		channels = 1
 	}
@@ -296,8 +315,8 @@ func newStreamHandle(sampleRate, channels, maxBlockFrames int) *streamHandle {
 	if channels == 2 {
 		bufR = make([]float32, stageCap)
 	}
-	return &streamHandle{
-		ring:       moho.NewFramedPCMRing(streamRingFrames, frameBytes),
+	sh := &streamHandle{
+		ownedRing:  moho.NewFramedPCMRing(streamRingFrames, frameBytes),
 		channels:   channels,
 		sampleRate: sampleRate,
 		wake:       make(chan struct{}, 1),
@@ -305,16 +324,44 @@ func newStreamHandle(sampleRate, channels, maxBlockFrames int) *streamHandle {
 		scratch:    make([]byte, maxBlockFrames*frameBytes),
 		bufL:       make([]float32, stageCap),
 		bufR:       bufR,
+		fadeFrames: streamFadeFrames(outputRate),
+	}
+	sh.ring = &sh.ownedRing
+	return sh
+}
+
+func newLiveStreamHandle(sampleRate, channels, maxBlockFrames, outputRate int, ring *moho.PCMRing) *streamHandle {
+	if channels != 2 {
+		channels = 1
+	}
+	frameBytes := channels * 4
+	stageCap := max(maxBlockFrames*4, 4096) + 16
+	var bufR []float32
+	if channels == 2 {
+		bufR = make([]float32, stageCap)
+	}
+	return &streamHandle{
+		ring:       ring,
+		live:       true,
+		channels:   channels,
+		sampleRate: sampleRate,
+		scratch:    make([]byte, maxBlockFrames*frameBytes),
+		bufL:       make([]float32, stageCap),
+		bufR:       bufR,
+		fadeFrames: streamFadeFrames(outputRate),
 	}
 }
 
 func (s *streamHandle) signalStop() {
-	if s.stopped.CompareAndSwap(false, true) {
+	if s.stopped.CompareAndSwap(false, true) && s.stop != nil {
 		close(s.stop)
 	}
 }
 
 func (s *streamHandle) signalWake() {
+	if s.wake == nil {
+		return
+	}
 	select {
 	case s.wake <- struct{}{}:
 	default:
@@ -336,6 +383,7 @@ type playVoicePayload struct {
 	hpfHz           float64
 	itdL            float32
 	itdR            float32
+	startFrame      int
 	loop            pcm.LoopPoints
 	protected       bool
 	playDuringPause bool
@@ -348,6 +396,8 @@ type voiceSlot struct {
 	started         uint64
 	active          bool
 	stopping        bool
+	paused          bool
+	pauseGain       pcm.GainRamp
 	bus             BusID
 	groupID         uint32
 	priority        float32
@@ -388,6 +438,8 @@ func (v *voiceSlot) clear() {
 	v.started = 0
 	v.active = false
 	v.stopping = false
+	v.paused = false
+	v.pauseGain = pcm.NewGainRamp(1.0)
 	v.bus = MasterBus
 	v.groupID = 0
 	v.priority = 0
@@ -419,6 +471,24 @@ func (v *voiceSlot) initFromPayload(id VoiceID, seq uint64, bus BusID, p *playVo
 	v.buf = p.buf
 	v.stream = p.stream
 	v.loop = p.loop
+
+	if p.buf != nil {
+		if frames := p.buf.Frames(); frames > 0 {
+			sf := p.startFrame
+			if sf < 0 {
+				sf = 0
+			}
+			if p.loop.Enabled && p.loop.End > p.loop.Start && p.loop.End <= frames {
+				if sf >= p.loop.End {
+					loopLen := p.loop.End - p.loop.Start
+					sf = p.loop.Start + (sf-p.loop.Start)%loopLen
+				}
+			} else if sf >= frames {
+				sf = frames - 1
+			}
+			v.pos = float64(sf)
+		}
+	}
 
 	srcRate := outputRate
 	if p.buf != nil && p.buf.SampleRate > 0 {
@@ -460,6 +530,8 @@ func (v *voiceSlot) copyPlaybackForFade(dst *voiceSlot, fadeFrames int) {
 	dst.started = v.started
 	dst.active = true
 	dst.stopping = true
+	dst.paused = v.paused
+	dst.pauseGain = v.pauseGain
 	dst.bus = v.bus
 	dst.groupID = 0
 	dst.priority = -1
