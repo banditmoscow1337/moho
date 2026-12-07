@@ -9,6 +9,7 @@ func TestNativeInventory(t *testing.T) {
 	if err := b.Init(); err != nil {
 		t.Fatal(err)
 	}
+	defer b.Close()
 	if _, _, err := b.ListDevices(); err != nil {
 		t.Fatal(err)
 	}

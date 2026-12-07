@@ -1,5 +1,6 @@
-// Package pcm provides zero-allocation float32 PCM mixing, linear gain,
-// decibel conversion, click-free gain ramping, and hard/soft clipping helpers.
+// Package pcm provides zero-allocation float32 PCM mixing, [Format] descriptors,
+// linear/dB gain conversion, click-free [GainRamp] smoothing, stereo pan/balance,
+// per-channel operations, 4-point Hermite resampling, and hard/soft clipping.
 //
 // All buffer operations work on interleaved float32 samples or little-endian
 // IEEE 754 float32 byte slices matching [github.com/banditmoscow1337/moho]'s

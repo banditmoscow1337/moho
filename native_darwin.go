@@ -289,15 +289,23 @@ func macCallbacksInit() {
 }
 
 type macStream struct {
-	api          *coreAudioBackend
-	unit         uintptr
-	id           uintptr
-	playback     bool
-	fifo         PCMRing
-	inputBuffer  []byte
-	channels     int
-	lastCallback atomic.Int64
-	failed       atomic.Bool
+	api            *coreAudioBackend
+	unit           uintptr
+	id             uintptr
+	playback       bool
+	fifo           PCMRing
+	inputBuffer    []byte
+	channels       int
+	startedAt      time.Time
+	lastCallbackNS atomic.Int64 // monotonic nanoseconds since startedAt
+	failed         atomic.Bool
+}
+
+func (s *macStream) markCallback() {
+	if s.startedAt.IsZero() {
+		return
+	}
+	s.lastCallbackNS.Store(time.Since(s.startedAt).Nanoseconds())
 }
 
 func (b *coreAudioBackend) openUnit(c DeviceConfig, id uint32, playback bool) (_ *macStream, err error) {
@@ -314,10 +322,10 @@ func (b *coreAudioBackend) openUnit(c DeviceConfig, id uint32, playback bool) (_
 	queueFrames := int(uint64(c.SampleRate)*uint64(c.PeriodMillis)/1000) * 4
 	var inputBuffer []byte
 	if !playback {
-		inputBuffer = make([]byte, 8192*frameBytes)
+		inputBuffer = make([]byte, max(8192, queueFrames)*frameBytes)
 	}
-	s := &macStream{api: b, unit: unit, playback: playback, fifo: NewFramedPCMRing(queueFrames, frameBytes), inputBuffer: inputBuffer, channels: int(c.Channels)}
-	s.lastCallback.Store(time.Now().UnixNano())
+	s := &macStream{api: b, unit: unit, playback: playback, fifo: NewFramedPCMRing(queueFrames, frameBytes), inputBuffer: inputBuffer, channels: int(c.Channels), startedAt: time.Now()}
+	s.markCallback()
 	defer func() {
 		if err != nil {
 			_ = s.close()
@@ -379,7 +387,7 @@ func (s *macStream) transfer(buf []byte) (int, error) {
 	if s.failed.Load() {
 		return 0, errors.New("CoreAudio render failed")
 	}
-	if time.Since(time.Unix(0, s.lastCallback.Load())) > 2*time.Second {
+	if !s.startedAt.IsZero() && time.Since(s.startedAt)-time.Duration(s.lastCallbackNS.Load()) > 2*time.Second {
 		return 0, errors.New("CoreAudio device stopped calling back")
 	}
 	if s.playback {
@@ -389,7 +397,7 @@ func (s *macStream) transfer(buf []byte) (int, error) {
 }
 
 func (s *macStream) receive(flags, stamp uintptr, frames uint32) {
-	s.lastCallback.Store(time.Now().UnixNano())
+	s.markCallback()
 	size := int(frames) * s.channels * 4
 	if size > len(s.inputBuffer) {
 		s.failed.Store(true)
@@ -405,7 +413,7 @@ func (s *macStream) receive(flags, stamp uintptr, frames uint32) {
 }
 func (s *macStream) renderOutput(frames uint32, ptr unsafe.Pointer) {
 	s.api.playbackCallbacks.Add(1)
-	s.lastCallback.Store(time.Now().UnixNano())
+	s.markCallback()
 	if ptr == nil {
 		return
 	}

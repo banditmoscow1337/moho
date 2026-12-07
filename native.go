@@ -32,25 +32,40 @@ type nativeBackend interface {
 // nativeDevice bridges the independent capture and playback clocks. A bounded
 // queue keeps the latest microphone data; the output clock drives the callback.
 // This also keeps native I/O and encoding on different goroutines.
-type nativeDevice struct {
-	backend            nativeBackend
-	config             DeviceConfig
-	callback           DataCallback
-	mu                 sync.Mutex
-	stop               chan struct{}
-	done               chan struct{}
-	closed             bool
+type reconnectTracker struct {
 	reconnects         atomic.Uint64
 	openFailures       atomic.Uint64
 	lastReconnectError atomic.Value // string
 }
 
-func (d *nativeDevice) ReconnectStats() (uint64, uint64, string) {
+func (t *reconnectTracker) recordReconnect(err error) {
+	t.reconnects.Add(1)
+	if err != nil {
+		t.lastReconnectError.Store(err.Error())
+	}
+}
+
+func (t *reconnectTracker) recordOpenFailure() {
+	t.openFailures.Add(1)
+}
+
+func (t *reconnectTracker) ReconnectStats() (uint64, uint64, string) {
 	var reason string
-	if v := d.lastReconnectError.Load(); v != nil {
+	if v := t.lastReconnectError.Load(); v != nil {
 		reason = v.(string)
 	}
-	return d.reconnects.Load(), d.openFailures.Load(), reason
+	return t.reconnects.Load(), t.openFailures.Load(), reason
+}
+
+type nativeDevice struct {
+	backend  nativeBackend
+	config   DeviceConfig
+	callback DataCallback
+	mu       sync.Mutex
+	stop     chan struct{}
+	done     chan struct{}
+	closed   bool
+	reconnectTracker
 }
 
 func validateDeviceConfig(c DeviceConfig, cb DataCallback) error {
@@ -193,10 +208,7 @@ func (d *nativeDevice) run(stop <-chan struct{}, done chan<- struct{}, capture, 
 			return
 		default:
 		}
-		d.reconnects.Add(1)
-		if reason != nil {
-			d.lastReconnectError.Store(reason.Error())
-		}
+		d.recordReconnect(reason)
 		if d.config.OnDisconnect != nil {
 			d.config.OnDisconnect(reason)
 		}
@@ -217,7 +229,7 @@ func (d *nativeDevice) run(stop <-chan struct{}, done chan<- struct{}, capture, 
 			if err == nil {
 				break
 			}
-			d.openFailures.Add(1)
+			d.recordOpenFailure()
 			backoff = min(backoff*2, maxBackoff)
 		}
 	}

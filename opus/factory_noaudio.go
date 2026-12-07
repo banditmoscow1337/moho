@@ -1,5 +1,7 @@
 //go:build moho_noaudio
 
+// Package opus provides a disabled [voice.CodecFactory] stub when built with
+// -tags moho_noaudio so headless builds avoid pulling in the Opus codec.
 package opus
 
 import (

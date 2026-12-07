@@ -1,5 +1,5 @@
 // Package mixer implements a playback-only game sound and music mixer built on
-// top of [moho], supporting voice priority, protected sounds, asynchronous
+// top of [github.com/banditmoscow1337/moho], supporting voice priority, protected sounds, asynchronous
 // streaming, 8/16/24/32-bit float PCM conversion, and optional slog diagnostics.
 package mixer
 
@@ -28,22 +28,8 @@ const (
 // Zero means that a sound was declined because all eligible voices had higher priority.
 type VoiceID uint64
 
-// PCMFormat describes interleaved, little-endian PCM.
-// Supported BitsPerSample: 8 (unsigned), 16 (signed int16), 24 (signed int24), 32 (IEEE float32).
-type PCMFormat struct {
-	Channels      int
-	BitsPerSample int
-	SampleRate    int
-}
-
-func (f PCMFormat) frameBytes() (int, error) {
-	if (f.Channels != 1 && f.Channels != 2) ||
-		(f.BitsPerSample != 8 && f.BitsPerSample != 16 && f.BitsPerSample != 24 && f.BitsPerSample != 32) ||
-		f.SampleRate < 1 || f.SampleRate > 384000 {
-		return 0, fmt.Errorf("unsupported PCM format %+v", f)
-	}
-	return f.Channels * f.BitsPerSample / 8, nil
-}
+// PCMFormat is an alias for [pcm.Format] preserved for backward compatibility.
+type PCMFormat = pcm.Format
 
 // Sound is a static PCM sound or a stream that supplies PCM through PCMOpener.
 // Keep its fields and the PCM bytes unchanged while using it with a Driver.
@@ -154,12 +140,19 @@ type cachedPCM struct {
 	data   []byte
 }
 
+const (
+	defaultPeriodMillis uint32 = 10
+	minPeriodMillis     uint32 = 5
+	maxPeriodMillis     uint32 = 20
+)
+
 type driverConfig struct {
 	appName        string
 	streamName     string
 	logger         *slog.Logger
 	reportInterval time.Duration
 	softClip       bool
+	periodMillis   uint32
 }
 
 // Option configures a Driver created by New or NewWithBackend.
@@ -190,6 +183,12 @@ func WithSoftClip(enabled bool) Option {
 	return func(c *driverConfig) { c.softClip = enabled }
 }
 
+// WithPeriodMillis sets the target audio device period in milliseconds.
+// Values are clamped to [5, 20] ms; the default is 10 ms.
+func WithPeriodMillis(ms uint32) Option {
+	return func(c *driverConfig) { c.periodMillis = ms }
+}
+
 // New opens a playback-only device with a bounded number of voices.
 func New(maxVoices int, opts ...Option) (*Driver, error) {
 	return NewWithBackend(maxVoices, moho.NewDefaultBackend(), opts...)
@@ -208,6 +207,7 @@ func NewWithBackend(maxVoices int, backend moho.Backend, opts ...Option) (*Drive
 		appName:        "moho",
 		streamName:     "Audio playback",
 		reportInterval: 3 * time.Second,
+		periodMillis:   defaultPeriodMillis,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -216,6 +216,11 @@ func NewWithBackend(maxVoices int, backend moho.Backend, opts ...Option) (*Drive
 	}
 	if cfg.reportInterval <= 0 {
 		cfg.reportInterval = 3 * time.Second
+	}
+	if cfg.periodMillis < minPeriodMillis {
+		cfg.periodMillis = minPeriodMillis
+	} else if cfg.periodMillis > maxPeriodMillis {
+		cfg.periodMillis = maxPeriodMillis
 	}
 	d := &Driver{
 		backend: backend, voices: make([]soundVoice, maxVoices), cache: make(map[string]cachedPCM),
@@ -227,7 +232,7 @@ func NewWithBackend(maxVoices int, backend moho.Backend, opts ...Option) (*Drive
 		return nil, err
 	}
 	device, err := backend.Open(moho.DeviceConfig{
-		SampleRate: soundOutputRate, Channels: 2, PeriodMillis: 20, PlaybackOnly: true,
+		SampleRate: soundOutputRate, Channels: 2, PeriodMillis: cfg.periodMillis, PlaybackOnly: true,
 		AppName: cfg.appName, PlaybackStreamName: cfg.streamName,
 	}, d.callback)
 	if err != nil {
@@ -254,7 +259,7 @@ func (d *Driver) staticPCM(sound *Sound) ([]byte, error) {
 		}
 		return cached.data, nil
 	}
-	width, err := sound.Format.frameBytes()
+	width, err := sound.Format.FrameBytes()
 	if err != nil {
 		return nil, err
 	}
@@ -312,7 +317,7 @@ func (d *Driver) play(sound *Sound, priority float64, loop, duringPause bool) (V
 	if sound.Streaming && sound.PCMOpener == nil {
 		return 0, errors.New("streaming sound has no PCM opener")
 	}
-	width, err := sound.Format.frameBytes()
+	width, err := sound.Format.FrameBytes()
 	if err != nil {
 		return 0, err
 	}

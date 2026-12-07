@@ -275,3 +275,32 @@ func BenchmarkDriverCallbackMatrix(b *testing.B) {
 		})
 	}
 }
+
+func TestWithPeriodMillis(t *testing.T) {
+	cases := []struct {
+		name string
+		opts []Option
+		want uint32
+	}{
+		{"default", nil, 10},
+		{"5ms", []Option{WithPeriodMillis(5)}, 5},
+		{"15ms", []Option{WithPeriodMillis(15)}, 15},
+		{"20ms", []Option{WithPeriodMillis(20)}, 20},
+		{"clampLow", []Option{WithPeriodMillis(1)}, 5},
+		{"clampZero", []Option{WithPeriodMillis(0)}, 5},
+		{"clampHigh", []Option{WithPeriodMillis(50)}, 20},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &testBackend{}
+			d, err := NewWithBackend(4, b, tc.opts...)
+			if err != nil {
+				t.Fatalf("NewWithBackend: %v", err)
+			}
+			defer d.Close()
+			if b.config.PeriodMillis != tc.want {
+				t.Fatalf("PeriodMillis = %d, want %d", b.config.PeriodMillis, tc.want)
+			}
+		})
+	}
+}

@@ -51,6 +51,16 @@ func (r *PCMRing) Cap() int {
 	return len(r.buf)
 }
 
+// Free returns the number of free bytes currently available for writing.
+func (r *PCMRing) Free() int {
+	return len(r.buf) - r.Len()
+}
+
+// FrameBytes returns the frame alignment in bytes used by the ring.
+func (r *PCMRing) FrameBytes() int {
+	return r.frameBytes
+}
+
 // WriteBytes copies up to len(src) bytes (rounded down to whole PCM frames)
 // into the ring and returns the number of bytes written. Must only be called
 // by the single writer.

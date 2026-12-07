@@ -1,0 +1,90 @@
+package dsp
+
+import (
+	"math"
+	"testing"
+)
+
+// TestDSP10sImpulse30sSilenceStability verifies Phase 5.1 stability criteria:
+// 10 seconds of impulses followed by 30 seconds of silence through the full DSP
+// chain without NaN, Inf, or denormal spikes, plus +18 dBFS Master Limiter
+// brickwall compliance strictly within [-1.0, +1.0].
+func TestDSP10sImpulse30sSilenceStability(t *testing.T) {
+	const sr = 48000
+	const block = 480 // 10 ms
+
+	svf := NewSVF(sr, LowPass, 2500, 2.0, 0)
+	bq := NewBiquad(sr, Bell, 1200, 1.5, 4.0)
+	del := NewStereoDelay(sr, StereoDelayConfig{
+		TimeL:    0.21,
+		TimeR:    0.33,
+		Feedback: 0.6,
+		Damping:  0.4,
+		Wet:      0.4,
+		Dry:      1.0,
+		PingPong: true,
+	})
+	rev := NewReverb(sr, PresetCave) // 4.5s RT60 long tail
+	comp := NewCompressor(sr, DefaultCompressorConfig())
+	lim := NewLimiter(sr, DefaultLimiterConfig())
+
+	l := make([]float32, block)
+	r := make([]float32, block)
+
+	// 10 seconds of periodic +18 dBFS impulses (1000 blocks of 10 ms).
+	amp18 := float32(dbToLinear(18.0))
+	for b := range 1000 {
+		clear(l)
+		clear(r)
+		if b%50 == 0 {
+			l[0] = amp18
+			r[0] = -amp18
+			l[1] = -amp18 * 0.5
+			r[1] = amp18 * 0.5
+		}
+		svf.Process(l, r)
+		bq.Process(l, r)
+		del.Process(l, r)
+		rev.Process(l, r)
+		comp.Process(l, r)
+		lim.Process(l, r)
+
+		assertFiniteAndNoDenormals(t, "chain-10s-L", l)
+		assertFiniteAndNoDenormals(t, "chain-10s-R", r)
+		for i := range l {
+			if l[i] > 1.0 || l[i] < -1.0 || r[i] > 1.0 || r[i] < -1.0 {
+				t.Fatalf("Master Limiter exceeded [-1,+1] during +18 dBFS burst at block %d sample %d: L=%v R=%v", b, i, l[i], r[i])
+			}
+		}
+	}
+
+	// 30 seconds of silence (3000 blocks of 10 ms).
+	var finalTailPeak float32
+	for b := range 3000 {
+		clear(l)
+		clear(r)
+		svf.Process(l, r)
+		bq.Process(l, r)
+		del.Process(l, r)
+		rev.Process(l, r)
+		comp.Process(l, r)
+		lim.Process(l, r)
+
+		assertFiniteAndNoDenormals(t, "chain-30s-silence-L", l)
+		assertFiniteAndNoDenormals(t, "chain-30s-silence-R", r)
+		if b >= 2900 { // final 1 second
+			for i := range l {
+				if a := float32(math.Abs(float64(l[i]))); a > finalTailPeak {
+					finalTailPeak = a
+				}
+				if a := float32(math.Abs(float64(r[i]))); a > finalTailPeak {
+					finalTailPeak = a
+				}
+			}
+		}
+	}
+
+	if finalTailPeak > 1e-4 {
+		t.Fatalf("DSP chain failed to decay after 30s of silence: finalTailPeak = %e", finalTailPeak)
+	}
+}

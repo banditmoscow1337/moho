@@ -346,6 +346,10 @@ func (p *pulseAPI) open(c DeviceConfig, input, output string) (pcmStream, pcmStr
 	return capture, &pulseStream{api: p, handle: out, playback: true}, nil
 }
 
+// pulseStream wraps a libpulse-simple handle. libpulse-simple is not safe for
+// concurrent free/flush while pa_simple_read is blocked, so pulseStream
+// intentionally omits streamInterrupter and relies on fragsize = periodBytes
+// to bound normal shutdown latency.
 type pulseStream struct {
 	api      *pulseAPI
 	handle   uintptr

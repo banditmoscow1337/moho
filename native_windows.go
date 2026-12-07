@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -246,24 +245,14 @@ func (b *wasapiBackend) Open(c DeviceConfig, cb DataCallback) (Device, error) {
 }
 
 type wasapiDevice struct {
-	api                *wasapiBackend
-	config             DeviceConfig
-	callback           DataCallback
-	mu                 sync.Mutex
-	stop               chan struct{}
-	done               chan struct{}
-	closed             bool
-	reconnects         atomic.Uint64
-	openFailures       atomic.Uint64
-	lastReconnectError atomic.Value // string
-}
-
-func (d *wasapiDevice) ReconnectStats() (uint64, uint64, string) {
-	var reason string
-	if v := d.lastReconnectError.Load(); v != nil {
-		reason = v.(string)
-	}
-	return d.reconnects.Load(), d.openFailures.Load(), reason
+	api      *wasapiBackend
+	config   DeviceConfig
+	callback DataCallback
+	mu       sync.Mutex
+	stop     chan struct{}
+	done     chan struct{}
+	closed   bool
+	reconnectTracker
 }
 
 func (d *wasapiDevice) Start() error {
@@ -356,7 +345,10 @@ func (d *wasapiDevice) openStream(enum uintptr, id DeviceID, flow uintptr) (resu
 	format := waveFormat{Tag: 3, Channels: uint16(d.config.Channels), Rate: d.config.SampleRate, Bits: 32, Align: uint16(d.config.Channels * 4), BytesPerSec: d.config.SampleRate * d.config.Channels * 4}
 	// Shared-mode engine converts channel layout and rate to the device mix.
 	const flags = 0x80000000 | 0x08000000
-	err = winOK(winCall(result.client, 3, 0, flags, 1000000, 0, uintptr(unsafe.Pointer(&format)), 0), "IAudioClient.Initialize")
+	// Buffer duration in 100 ns units: at least 100 ms and at least 3 periods so
+	// large PeriodMillis configurations never exceed the allocated WASAPI buffer.
+	hnsDuration := max(uint64(1000000), uint64(d.config.PeriodMillis)*10000*3)
+	err = winOK(winCall(result.client, 3, 0, flags, uintptr(hnsDuration), 0, uintptr(unsafe.Pointer(&format)), 0), "IAudioClient.Initialize")
 	runtime.KeepAlive(&format)
 	if err != nil {
 		return result, err
@@ -437,13 +429,12 @@ func (d *wasapiDevice) run(stop <-chan struct{}, done chan<- struct{}, ready cha
 		}
 		if sessionStarted {
 			backoff = 300 * time.Millisecond
-			d.reconnects.Add(1)
-			d.lastReconnectError.Store(err.Error())
+			d.recordReconnect(err)
 			if d.config.OnDisconnect != nil {
 				d.config.OnDisconnect(err)
 			}
 		} else {
-			d.openFailures.Add(1)
+			d.recordOpenFailure()
 			backoff = min(backoff*2, maxBackoff)
 		}
 		// Device invalidation (including default-device changes) reopens both
@@ -518,6 +509,10 @@ func (d *wasapiDevice) session(stop <-chan struct{}, signal func(error)) error {
 		silence = make([]byte, len(q.data))
 	}
 	input, output := make([]byte, frames*int(d.config.Channels)*4), make([]byte, frames*int(d.config.Channels)*4)
+	pollInterval := min(time.Duration(d.config.PeriodMillis)*time.Millisecond/2, 5*time.Millisecond)
+	if pollInterval < time.Millisecond {
+		pollInterval = time.Millisecond
+	}
 	nextCheck := time.Now().Add(time.Second)
 	for {
 		select {
@@ -548,7 +543,7 @@ func (d *wasapiDevice) session(stop <-chan struct{}, signal func(error)) error {
 				}
 			}
 		}
-		if !sleepOrStop(5*time.Millisecond, stop, nil) {
+		if !sleepOrStop(pollInterval, stop, nil) {
 			return nil
 		}
 	}
@@ -600,11 +595,15 @@ func (d *wasapiDevice) render(s wasapiStream, q *captureQueue, input, output []b
 	if padding > s.frames {
 		return errors.New("invalid WASAPI render padding")
 	}
+	effectivePeriod := min(period, int(s.frames))
+	if effectivePeriod < 1 {
+		effectivePeriod = 1
+	}
 	available := int(s.frames - padding)
-	if available < period {
+	if available < effectivePeriod {
 		return nil
 	}
-	nframes := min(period, available)
+	nframes := min(effectivePeriod, available)
 	size := nframes * int(d.config.Channels) * 4
 	if q != nil {
 		q.pop(input[:size])

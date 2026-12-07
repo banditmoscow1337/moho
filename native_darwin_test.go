@@ -30,9 +30,10 @@ func TestCoreAudioPlaybackTransferSkipsDeviceProperty(t *testing.T) {
 	}
 	s := &macStream{
 		api: b, playback: true, channels: 2,
-		fifo: NewFramedPCMRing(32, 8),
+		fifo:      NewFramedPCMRing(32, 8),
+		startedAt: time.Now(),
 	}
-	s.lastCallback.Store(time.Now().UnixNano())
+	s.markCallback()
 	for i := 0; i < 32; i++ {
 		if n, err := s.transfer(make([]byte, 8)); n != 8 || err != nil {
 			t.Fatalf("transfer %d: n=%d err=%v", i, n, err)
@@ -43,7 +44,7 @@ func TestCoreAudioPlaybackTransferSkipsDeviceProperty(t *testing.T) {
 	}
 	// The callback-liveness check still requests a reconnect if the
 	// previous output device stops producing callbacks.
-	s.lastCallback.Store(time.Now().Add(-3 * time.Second).UnixNano())
+	s.lastCallbackNS.Store(time.Since(s.startedAt).Nanoseconds() - int64(3*time.Second))
 	if _, err := s.transfer(make([]byte, 8)); err == nil {
 		t.Fatal("stopped CoreAudio callback did not request a reconnect")
 	}
